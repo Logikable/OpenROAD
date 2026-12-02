@@ -209,6 +209,17 @@ struct PendingGraphUpdate
   FrNet* net = nullptr;
 };
 
+// Precomputed layer-to-layer via costs and reference wire resistance for a 3D
+// maze routing pass (read-only across worker threads).
+struct Maze3DViaCosts
+{
+  std::vector<float> down_default;
+  std::vector<float> up_default;
+  std::vector<float> down_res_aware;
+  std::vector<float> up_res_aware;
+  double default_wire_res = 0.0;
+};
+
 // Reusable scratch buffers for 3D maze routing, sized to the active edge's
 // local routing region [region_x1, region_x2] x [region_y1, region_y2].
 struct Maze3DScratch
@@ -230,6 +241,8 @@ struct Maze3DScratch
   std::vector<parent3D> pr;
   std::vector<uint8_t> pop_heap2;
   std::vector<bool> visited;
+  std::vector<float> wire_step_cost;
+  std::unordered_map<uint32_t, int> coord_dedup_map;
   MinHeap3D src_heap;
   // When non-null, 2D usage updates are deferred here for deterministic
   // post-pass replay instead of mutating graph2d_ directly.
@@ -701,12 +714,29 @@ class FastRouteCore
                            int to_y,
                            bool is_via);
   void mazeRouteMSMDOrder3D(int expand, int ripupTHlb, int ripupTHub);
+  // Precomputes read-only per-layer via costs and reference wire resistance
+  // for a 3D maze routing pass.
+  Maze3DViaCosts computeMaze3DViaCosts();
+  // Collects net IDs eligible for 3D maze routing from the first end_ind
+  // entries of tree_order_pv_.
+  std::vector<int> collectActiveMaze3DNets(int end_ind) const;
+  // Routes all eligible edges of a single net using net-local scratch buffers.
+  void mazeRouteNet3D(int netID,
+                      int expand,
+                      int ripupTHlb,
+                      int ripupTHub,
+                      int max_reroute_iter,
+                      const Maze3DViaCosts& via_costs,
+                      Maze3DScratch& scratch,
+                      bool& recovered_edge);
   bool canRunMaze3D(int overflow_2d) const;
+  // Seeds source or destination subtree grid points into scratch.
   void addNeighborPoints(int netID,
                          int n1,
                          int n2,
                          bool is_src,
                          Maze3DScratch& scratch);
+  // Initializes the 3D maze source heap and destination set for one edge.
   void setupHeap3D(int netID, int edgeID, Maze3DScratch& scratch);
   void newUpdateNodeLayers(std::vector<TreeNode>& treenodes,
                            int edgeID,
@@ -824,7 +854,10 @@ class FastRouteCore
   void releaseNetResources(int netID);
 
   // utility functions
-  void setTreeNodesVariables(int netID);
+  // Recomputes per-node layer bounds and aliases duplicate Steiner coordinates
+  // using the caller-owned coord_map scratch buffer.
+  void setTreeNodesVariables(int netID,
+                             std::unordered_map<uint32_t, int>& coord_map);
   int splitEdge(std::vector<TreeEdge>& treeedges,
                 std::vector<TreeNode>& treenodes,
                 int n1,
@@ -1074,11 +1107,6 @@ class FastRouteCore
   std::vector<int> xcor_;
   std::vector<int> ycor_;
   std::vector<int> dcor_;
-  // Scratch map for setTreeNodesVariables() coordinate deduplication.
-  // Maps a packed (x,y) grid position to the dcor index of the first node
-  // inserted at that position, replacing an O(numpoints^2) linear scan with
-  // O(1) average lookups. Reused across calls to avoid per-call allocation.
-  std::unordered_map<uint32_t, int> tree_node_coord_dedup_;
 
   std::vector<FrNet*> nets_;
   std::unordered_map<odb::dbNet*, int> db_net_id_map_;  // db net -> net id
