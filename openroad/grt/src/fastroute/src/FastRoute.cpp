@@ -671,6 +671,37 @@ void FastRouteCore::updateEdge3DUsage(int x,
   }
 }
 
+void FastRouteCore::applyUsageUpdate(
+    const int x,
+    const int y,
+    const int layer,
+    const EdgeDirection direction,
+    FrNet* net,
+    const int sign,
+    std::vector<PendingGraphUpdate>* pending_updates)
+{
+  const int8_t delta_3d = sign * net->getLayerEdgeCost(layer);
+  if (pending_updates != nullptr) {
+    const bool vertical = direction == EdgeDirection::Vertical;
+    auto& edge = vertical ? v_edges_3D_[layer][y][x] : h_edges_3D_[layer][y][x];
+    edge.usage += delta_3d;
+    pending_updates->push_back(PendingGraphUpdate{
+        .vertical = vertical,
+        .x = static_cast<int16_t>(x),
+        .y = static_cast<int16_t>(y),
+        .delta = static_cast<int16_t>(sign * net->getEdgeCost()),
+        .net = net,
+    });
+    return;
+  }
+  if (direction == EdgeDirection::Vertical) {
+    graph2d_.updateUsageV(x, y, net, sign * net->getEdgeCost());
+  } else {
+    graph2d_.updateUsageH(x, y, net, sign * net->getEdgeCost());
+  }
+  updateEdge3DUsage(x, y, layer, direction, delta_3d);
+}
+
 void FastRouteCore::setEdge3DCapacity(int x,
                                       int y,
                                       int layer,
