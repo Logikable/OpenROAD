@@ -239,12 +239,42 @@ class NegotiationLegalizer
                       bool print_row);
   void ripUp(int cell_idx);
   void place(int cell_idx, int x, int y);
+  struct ReadBounds
+  {
+    int x_min{std::numeric_limits<int>::max()};
+    int x_max{-1};
+    int y_min{std::numeric_limits<int>::max()};
+    int y_max{-1};
+  };
+  struct TileBox
+  {
+    int tx0{0};
+    int ty0{0};
+    int tx1{-1};
+    int ty1{-1};
+  };
+  [[nodiscard]] TileBox computeReadTileBox(const NegCell& cell,
+                                           const ReadBounds* rb) const;
+  [[nodiscard]] bool hasTileConflict(const std::vector<uint32_t>& tile_stamps,
+                                     const TileBox& box,
+                                     uint32_t stamp) const;
+  void stampFootprintTiles(std::vector<uint32_t>& tile_stamps,
+                           int cell_idx,
+                           int x,
+                           int y,
+                           uint32_t stamp) const;
+  bool tryMoveCellSerial(int cell_idx, int iter);
   [[nodiscard]] std::pair<int, int> findBestLocation(int cell_idx,
-                                                     int iter = 0) const;
+                                                     int iter = 0,
+                                                     ReadBounds* read_bounds
+                                                     = nullptr,
+                                                     bool ignore_self
+                                                     = false) const;
   [[nodiscard]] double negotiationCost(int cell_idx,
                                        int x,
                                        int y,
-                                       double abort_bound) const;
+                                       double abort_bound,
+                                       bool ignore_self = false) const;
   [[nodiscard]] double targetCost(int cell_idx, int x, int y) const;
   [[nodiscard]] double targetCostFromDisp(int disp) const;
   // A row is several site widths tall (7.4x on nangate45), so adding raw row
@@ -413,6 +443,7 @@ class NegotiationLegalizer
   //     (+ 1 DBU accounts for EXACT edge-spacing rules; markFootprintDirty
   //     adds +/- 2 rows to cover row-snapping boundaries).
   int dirty_tiles_w_{0};
+  int max_pad_{kMinGapHalo};
   int drc_halo_x_{kMinGapHalo};
   int drc_halo_dbu_y_{0};
   uint32_t dirty_gen_{1};

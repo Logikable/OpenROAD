@@ -448,6 +448,92 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
 // ripUp / place
 // ===========================================================================
 
+NegotiationLegalizer::TileBox NegotiationLegalizer::computeReadTileBox(
+    const NegCell& cell,
+    const ReadBounds* rb) const
+{
+  int x_min = cell.x;
+  int x_max = cell.x + cell.width - 1;
+  int y_min = cell.y;
+  int y_max = cell.y + cell.height - 1;
+  if (rb != nullptr && rb->x_max >= rb->x_min) {
+    x_min = std::min(x_min, rb->x_min);
+    x_max = std::max(x_max, rb->x_max);
+    y_min = std::min(y_min, rb->y_min);
+    y_max = std::max(y_max, rb->y_max);
+  }
+  const int x0 = std::clamp(x_min - drc_halo_x_, 0, grid_w_ - 1);
+  const int x1 = std::clamp(x_max + drc_halo_x_, 0, grid_w_ - 1);
+  const int y_lo = std::clamp(y_min, 0, grid_h_ - 1);
+  const int y_hi = std::clamp(y_max + 1, 0, grid_h_);
+  const int y0
+      = drc_halo_dbu_y_ > 0
+            ? dpl_grid_->gridSnapDownY(DbuY{row_y_dbu_[y_lo] - drc_halo_dbu_y_})
+                  .v
+            : y_lo;
+  const int y1
+      = drc_halo_dbu_y_ > 0
+            ? dpl_grid_->gridEndY(DbuY{row_y_dbu_[y_hi] + drc_halo_dbu_y_}).v
+            : y_hi;
+  return {
+      .tx0 = x0 / kDirtyTileSize,
+      .ty0 = std::max(0, y0 - 3) / kDirtyTileSize,
+      .tx1 = x1 / kDirtyTileSize,
+      .ty1 = std::min(grid_h_ - 1, y1 + 3) / kDirtyTileSize,
+  };
+}
+
+void NegotiationLegalizer::stampFootprintTiles(
+    std::vector<uint32_t>& tile_stamps,
+    const int cell_idx,
+    const int x,
+    const int y,
+    const uint32_t stamp) const
+{
+  const NegCell& c = cells_[cell_idx];
+  const int tx0 = std::max(0, x - max_pad_) / kDirtyTileSize;
+  const int tx1
+      = std::min(grid_w_ - 1, x + c.width - 1 + max_pad_) / kDirtyTileSize;
+  const int ty0 = std::max(0, y) / kDirtyTileSize;
+  const int ty1 = std::min(grid_h_ - 1, y + c.height) / kDirtyTileSize;
+  for (int ty = ty0; ty <= ty1; ++ty) {
+    const int row_off = ty * dirty_tiles_w_;
+    for (int tx = tx0; tx <= tx1; ++tx) {
+      tile_stamps[row_off + tx] = stamp;
+    }
+  }
+}
+
+bool NegotiationLegalizer::hasTileConflict(
+    const std::vector<uint32_t>& tile_stamps,
+    const TileBox& box,
+    const uint32_t stamp) const
+{
+  for (int ty = box.ty0; ty <= box.ty1; ++ty) {
+    const int row_off = ty * dirty_tiles_w_;
+    for (int tx = box.tx0; tx <= box.tx1; ++tx) {
+      if (tile_stamps[row_off + tx] == stamp) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool NegotiationLegalizer::tryMoveCellSerial(const int cell_idx, const int iter)
+{
+  if (cells_[cell_idx].fixed
+      || (iter >= kIsolationPt
+          && (isCellDirty(cell_idx) ? isCellLegal(cell_idx)
+                                    : cells_[cell_idx].legal))) {
+    return false;
+  }
+  ripUp(cell_idx);
+  const auto [bx, by] = findBestLocation(cell_idx, iter);
+  place(cell_idx, bx, by);
+  return true;
+}
+
 void NegotiationLegalizer::ripUp(int cell_idx)
 {
   eraseCellFromDplGrid(cell_idx);
@@ -617,8 +703,11 @@ NegotiationLegalizer::SearchWindow NegotiationLegalizer::buildSearchWindow(
 // wavefronts of increasing displacement, with branch-and-bound pruning
 // ===========================================================================
 
-std::pair<int, int> NegotiationLegalizer::findBestLocation(int cell_idx,
-                                                           int iter) const
+std::pair<int, int> NegotiationLegalizer::findBestLocation(
+    int cell_idx,
+    int iter,
+    ReadBounds* read_bounds,
+    const bool ignore_self) const
 {
   const NegCell& cell = cells_[cell_idx];
 
@@ -681,7 +770,16 @@ std::pair<int, int> NegotiationLegalizer::findBestLocation(int cell_idx,
       return;
     }
 
-    double cost = negotiationCost(cell_idx, target_x, target_y, best_cost);
+    if (read_bounds != nullptr) {
+      read_bounds->x_min = std::min(read_bounds->x_min, target_x);
+      read_bounds->x_max
+          = std::max(read_bounds->x_max, target_x + cell.width - 1);
+      read_bounds->y_min = std::min(read_bounds->y_min, target_y);
+      read_bounds->y_max
+          = std::max(read_bounds->y_max, target_y + cell.height - 1);
+    }
+    double cost
+        = negotiationCost(cell_idx, target_x, target_y, best_cost, ignore_self);
     if (cost > best_cost || (cost == best_cost && rank >= best_rank)) {
       // Already loses on displacement + congestion, or ties the incumbent
       // with a losing rank — the DRC term below only adds cost, so neither
@@ -955,7 +1053,8 @@ std::pair<int, int> NegotiationLegalizer::findBestLocation(int cell_idx,
 double NegotiationLegalizer::negotiationCost(int cell_idx,
                                              int x,
                                              int y,
-                                             double abort_bound) const
+                                             double abort_bound,
+                                             const bool ignore_self) const
 {
   const NegCell& cell = cells_[cell_idx];
   double cost = targetCost(cell_idx, x, y);
@@ -974,8 +1073,11 @@ double NegotiationLegalizer::negotiationCost(int cell_idx,
         return cost + kInfCost;  // blockage
       }
       // Congestion term: h * p  (Eq. 10).
-      // Usage is incremented by 1 to account for this cell being placed.
-      const auto usageWithCell = static_cast<double>(g.usage + 1);
+      const bool in_self = ignore_self && gx >= cell.x
+                           && gx < cell.x + cell.width && gy >= cell.y
+                           && gy < cell.y + cell.height;
+      const auto usageWithCell
+          = static_cast<double>(g.usage + (in_self ? 0 : 1));
       const auto cap = static_cast<double>(g.capacity);
       const double penalty = usageWithCell / cap;
       cost += g.hist_cost * penalty;
