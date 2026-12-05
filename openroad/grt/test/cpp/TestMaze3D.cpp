@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -57,7 +58,10 @@ class Maze3DTestPeer
         /*expand=*/3, /*ripupTHlb=*/0, /*ripupTHub=*/10);
   }
 
-  static void route(FastRouteCore& router, const std::vector<int>& net_ids)
+  static void route(FastRouteCore& router,
+                    const std::vector<int>& net_ids,
+                    int expand = 3,
+                    int ripup_ub = 10)
   {
     router.getOverflow3D();
     router.tree_order_pv_.clear();
@@ -66,8 +70,7 @@ class Maze3DTestPeer
       order.treeIndex = net_id;
       router.tree_order_pv_.push_back(order);
     }
-    router.mazeRouteMSMDOrder3D(
-        /*expand=*/3, /*ripupTHlb=*/0, /*ripupTHub=*/10);
+    router.mazeRouteMSMDOrder3D(expand, /*ripupTHlb=*/0, ripup_ub);
     router.getOverflow3D();
   }
 
@@ -649,6 +652,166 @@ TEST_F(Maze3DTest, NonResistanceAwareRoutesUnconstrainedNets)
   const std::vector<GPoint3D> direct{{0, 2, 0}, {1, 2, 0}, {2, 2, 0}};
   expectRoute(uncon_net, direct);
   EXPECT_EQ(router_->totalOverflow(), 0);
+}
+
+TEST_F(Maze3DTest, LargeRegionDecodeExceedsInt16)
+{
+  // Exercise a local routing region whose 2D area exceeds INT16_MAX (32,767),
+  // verifying cross-point decoding (ind1 % reg_hv) does not truncate in 16-bit.
+  constexpr int kBigX = 200;
+  constexpr int kBigY = 200;
+  constexpr int kBigLayers = 2;
+
+  auto* big_block = odb::dbBlock::create(block_, "large_region");
+  FastRouteCore big_router(
+      db_.get(), &logger_, &registry_, &stt_builder_, getSta());
+  big_router.setTileSize(100);
+  big_router.setGridsAndLayers(kBigX, kBigY, kBigLayers);
+  big_router.addLayerDirection(0, odb::dbTechLayerDir::HORIZONTAL);
+  big_router.addLayerDirection(1, odb::dbTechLayerDir::VERTICAL);
+  big_router.initEdges();
+  big_router.initAuxVar();
+  big_router.setIncrementalGrt(true);
+  Maze3DTestPeer::setViaCost(big_router, 1);
+  for (int y = 0; y < kBigY; y++) {
+    for (int x = 0; x < kBigX - 1; x++) {
+      big_router.setEdgeCapacity(x, y, x + 1, y, 1, 10);
+    }
+  }
+  for (int y = 0; y < kBigY - 1; y++) {
+    for (int x = 0; x < kBigX; x++) {
+      big_router.setEdgeCapacity(x, y, x, y + 1, 2, 10);
+    }
+  }
+
+  auto make_l_path = [](int x1, int y1, int x2, int y2) {
+    std::vector<GPoint3D> pts;
+    for (int x = x1; x <= x2; x++) {
+      pts.push_back(GPoint3D{.x = static_cast<int16_t>(x),
+                             .y = static_cast<int16_t>(y1),
+                             .layer = 0});
+    }
+    for (int y = y1; y <= y2; y++) {
+      pts.push_back(GPoint3D{.x = static_cast<int16_t>(x2),
+                             .y = static_cast<int16_t>(y),
+                             .layer = 1});
+    }
+    pts.push_back(GPoint3D{.x = static_cast<int16_t>(x2),
+                           .y = static_cast<int16_t>(y2),
+                           .layer = 0});
+    return pts;
+  };
+
+  auto add_big_net = [&](const char* name,
+                         const std::vector<GPoint3D>& pins,
+                         const std::vector<RoutedEdge>& edges) {
+    auto* db_net = odb::dbNet::create(big_block, name);
+    FrNet* net = big_router.addNet(db_net,
+                                   /*is_clock=*/false,
+                                   /*is_local=*/false,
+                                   /*driver_idx=*/0,
+                                   /*cost=*/1,
+                                   /*min_layer=*/0,
+                                   /*max_layer=*/kBigLayers - 1,
+                                   /*slack=*/0,
+                                   /*edge_cost_per_layer=*/nullptr);
+    int net_id = -1;
+    bool exists = false;
+    big_router.getNetId(db_net, net_id, exists);
+    EXPECT_TRUE(exists);
+    for (const auto& pin : pins) {
+      net->addPin(pin.x, pin.y, pin.layer);
+    }
+    StTree tree;
+    tree.num_terminals = static_cast<int>(pins.size());
+    for (int i = 0; i < tree.num_terminals; i++) {
+      tree.node_to_pin_idx[i] = i;
+      TreeNode node{};
+      node.x = pins[i].x;
+      node.y = pins[i].y;
+      node.stackAlias = i;
+      node.assigned = true;
+      std::ranges::fill(node.nbr, -1);
+      std::ranges::fill(node.edge, -1);
+      node.botL = node.topL = pins[i].layer;
+      tree.nodes.push_back(node);
+    }
+    for (const auto& routed_edge : edges) {
+      const auto& grids = routed_edge.grids;
+      const int edge_id = static_cast<int>(tree.edges.size());
+      TreeEdge edge;
+      edge.n1 = edge.n1a = routed_edge.n1;
+      edge.n2 = edge.n2a = routed_edge.n2;
+      edge.assigned = true;
+      edge.len = std::abs(grids.front().x - grids.back().x)
+                 + std::abs(grids.front().y - grids.back().y);
+      edge.route.type = RouteType::MazeRoute;
+      edge.route.grids = grids;
+      edge.route.routelen = static_cast<int>(grids.size()) - 1;
+      for (int node_id : {edge.n1, edge.n2}) {
+        auto& node = tree.nodes[node_id];
+        const int layer
+            = node_id == edge.n1 ? grids.front().layer : grids.back().layer;
+        node.nbr[node.nbr_count] = node_id == edge.n1 ? edge.n2 : edge.n1;
+        node.edge[node.nbr_count++] = edge_id;
+        node.eID[node.conCNT] = edge_id;
+        node.heights[node.conCNT++] = layer;
+        node.botL = std::min<int>(node.botL, layer);
+        node.topL = std::max<int>(node.topL, layer);
+      }
+      for (int i = 0; i < edge.route.routelen; i++) {
+        const auto& from = grids[i];
+        const auto& to = grids[i + 1];
+        if (from.layer == to.layer) {
+          big_router.updateEdge2DAnd3DUsage(std::min(from.x, to.x),
+                                            std::min(from.y, to.y),
+                                            std::max(from.x, to.x),
+                                            std::max(from.y, to.y),
+                                            from.layer + 1,
+                                            1,
+                                            db_net);
+        }
+      }
+      tree.edges.push_back(std::move(edge));
+    }
+    Maze3DTestPeer::setTree(big_router, net_id, std::move(tree));
+    return net_id;
+  };
+
+  // Destination (199, 199) gives remd_cross = 39,999 > INT16_MAX on 200x200.
+  const int net2 = add_big_net("big_two_pin",
+                               {{0, 0, 0}, {199, 199, 0}},
+                               {{0, 1, make_l_path(0, 0, 199, 199)}});
+  // Three-pin net exercises multi-pin subtree decoding at remd_cross > 32,767.
+  const int net3 = add_big_net(
+      "big_three_pin",
+      {{0, 0, 0}, {199, 198, 0}, {199, 199, 0}},
+      {{0, 1, make_l_path(0, 0, 199, 198)},
+       {1, 2, {{199, 198, 0}, {199, 198, 1}, {199, 199, 1}, {199, 199, 0}}}});
+
+  ASSERT_NO_THROW(Maze3DTestPeer::route(
+      big_router, {net2, net3}, /*expand=*/1, /*ripup_ub=*/500));
+
+  const StTree routed2 = Maze3DTestPeer::getTree(big_router, net2);
+  ASSERT_EQ(routed2.edges.size(), 1);
+  const auto& grids2 = routed2.edges[0].route.grids;
+  ASSERT_FALSE(grids2.empty());
+  EXPECT_EQ(grids2.front().x, 0);
+  EXPECT_EQ(grids2.front().y, 0);
+  EXPECT_EQ(grids2.back().x, 199);
+  EXPECT_EQ(grids2.back().y, 199);
+  EXPECT_EQ(routed2.edges[0].len, 398);
+
+  const StTree routed3 = Maze3DTestPeer::getTree(big_router, net3);
+  ASSERT_GE(routed3.edges.size(), 2);
+  const auto& grids3 = routed3.edges[0].route.grids;
+  ASSERT_FALSE(grids3.empty());
+  EXPECT_EQ(grids3.front().x, 0);
+  EXPECT_EQ(grids3.front().y, 0);
+  EXPECT_EQ(grids3.back().x, 199);
+  EXPECT_GE(grids3.back().y, 198);
+  EXPECT_LE(grids3.back().y, 199);
+  EXPECT_EQ(big_router.totalOverflow(), 0);
 }
 
 }  // namespace
