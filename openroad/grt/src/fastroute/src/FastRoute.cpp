@@ -687,9 +687,11 @@ void FastRouteCore::applyUsageUpdate(
     edge.usage += delta_3d;
     pending_updates->push_back(PendingGraphUpdate{
         .vertical = vertical,
+        .layer = static_cast<int16_t>(layer),
+        .delta_3d = static_cast<int16_t>(delta_3d),
+        .delta = static_cast<int16_t>(sign * net->getEdgeCost()),
         .x = static_cast<int16_t>(x),
         .y = static_cast<int16_t>(y),
-        .delta = static_cast<int16_t>(sign * net->getEdgeCost()),
         .net = net,
     });
     return;

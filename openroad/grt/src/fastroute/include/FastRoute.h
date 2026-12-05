@@ -198,15 +198,28 @@ class MinHeap3D
   std::vector<int> pos_;
 };
 
-// Deferred 2D congestion-graph update recorded during 3D maze routing and
-// replayed in deterministic net order.
+// Deferred 2D congestion-graph update (plus 3D layer/delta for rollback)
+// recorded during 3D maze routing and replayed in deterministic net order.
 struct PendingGraphUpdate
 {
   bool vertical = false;
+  int16_t layer = 0;
+  int16_t delta_3d = 0;
+  int16_t delta = 0;
   int16_t x = 0;
   int16_t y = 0;
-  int16_t delta = 0;
   FrNet* net = nullptr;
+};
+
+// Conservative 2D bounding envelope enclosing the 3D grid edges a net's
+// mazeRouteNet3D() pass may read or update.
+struct Maze3DNetEnvelope
+{
+  int x1 = 0;
+  int x2 = -1;
+  int y1 = 0;
+  int y2 = -1;
+  bool active = false;
 };
 
 // Precomputed layer-to-layer via costs and reference wire resistance for a 3D
@@ -247,6 +260,15 @@ struct Maze3DScratch
   // When non-null, 2D usage updates are deferred here for deterministic
   // post-pass replay instead of mutating graph2d_ directly.
   std::vector<PendingGraphUpdate>* pending_updates = nullptr;
+  // When true, abort routing the current net before accessing outside
+  // [guard_x1, guard_x2] x [guard_y1, guard_y2] so the caller can roll back
+  // and replay the window serially with exact serial semantics.
+  bool check_guard_env = false;
+  bool envelope_escaped = false;
+  int guard_x1 = 0;
+  int guard_x2 = -1;
+  int guard_y1 = 0;
+  int guard_y2 = -1;
 
   bool inRegion(int x, int y) const
   {
@@ -720,6 +742,14 @@ class FastRouteCore
   // Collects net IDs eligible for 3D maze routing from the first end_ind
   // entries of tree_order_pv_.
   std::vector<int> collectActiveMaze3DNets(int end_ind) const;
+  // Computes a 2D bounding envelope for a net's 3D maze routing pass.
+  Maze3DNetEnvelope computeMaze3DNetEnvelope(const StTree& tree,
+                                             int expand,
+                                             int ripupTHlb,
+                                             int ripupTHub) const;
+  // Reverses 3D usage deltas recorded in updates (for exact rollback on
+  // envelope escape).
+  void rollbackMaze3DUpdates(const std::vector<PendingGraphUpdate>& updates);
   // Routes all eligible edges of a single net using net-local scratch buffers.
   void mazeRouteNet3D(int netID,
                       int expand,

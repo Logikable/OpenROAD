@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -684,6 +685,77 @@ float FastRouteCore::getMazeRouteCost3D(const int net_id,
   return base_cost + wire_resistance_cost;
 }
 
+Maze3DNetEnvelope FastRouteCore::computeMaze3DNetEnvelope(
+    const StTree& tree,
+    const int expand,
+    const int ripupTHlb,
+    const int ripupTHub) const
+{
+  Maze3DNetEnvelope envelope;
+  if (x_grid_ <= 0 || y_grid_ <= 0) {
+    return envelope;
+  }
+  int max_expand = 0;
+  for (const TreeEdge& edge : tree.edges) {
+    if (edge.len > ripupTHlb && edge.len < ripupTHub) {
+      envelope.active = true;
+      max_expand = std::max(max_expand, std::min(expand, edge.route.routelen));
+    }
+  }
+  if (!envelope.active) {
+    return envelope;
+  }
+  int min_x = x_grid_ - 1;
+  int max_x = 0;
+  int min_y = y_grid_ - 1;
+  int max_y = 0;
+  for (const auto& node : tree.nodes) {
+    min_x = std::min<int>(min_x, node.x);
+    max_x = std::max<int>(max_x, node.x);
+    min_y = std::min<int>(min_y, node.y);
+    max_y = std::max<int>(max_y, node.y);
+  }
+  for (const auto& edge : tree.edges) {
+    for (const auto& pt : edge.route.grids) {
+      min_x = std::min<int>(min_x, pt.x);
+      max_x = std::max<int>(max_x, pt.x);
+      min_y = std::min<int>(min_y, pt.y);
+      max_y = std::max<int>(max_y, pt.y);
+    }
+  }
+  if (min_x > max_x || min_y > max_y) {
+    envelope.active = false;
+    return envelope;
+  }
+  // Tight envelope: provably exact for 2-pin single-edge nets (max_expand+1),
+  // optimistic 1-step expand (expand+1) for multi-pin nets. Any multi-pin
+  // edge whose unclamped search box would exceed the envelope aborts before
+  // accessing outside it, triggering rollback and exact serial replay.
+  const int64_t max_dim = std::max(x_grid_, y_grid_);
+  const int pad = static_cast<int>(std::min<int64_t>(
+      max_dim,
+      static_cast<int64_t>((tree.num_terminals == 2 && tree.edges.size() == 1)
+                               ? max_expand
+                               : expand)
+          + 1));
+  envelope.x1 = std::max(0, min_x - pad);
+  envelope.x2 = std::min(x_grid_ - 1, max_x + pad);
+  envelope.y1 = std::max(0, min_y - pad);
+  envelope.y2 = std::min(y_grid_ - 1, max_y + pad);
+  return envelope;
+}
+
+void FastRouteCore::rollbackMaze3DUpdates(
+    const std::vector<PendingGraphUpdate>& updates)
+{
+  for (const PendingGraphUpdate& update : std::views::reverse(updates)) {
+    auto& edge = update.vertical
+                     ? v_edges_3D_[update.layer][update.y][update.x]
+                     : h_edges_3D_[update.layer][update.y][update.x];
+    edge.usage -= update.delta_3d;
+  }
+}
+
 Maze3DViaCosts FastRouteCore::computeMaze3DViaCosts()
 {
   Maze3DViaCosts costs;
@@ -902,6 +974,12 @@ void FastRouteCore::mazeRouteNet3D(const int netID,
       const int regionX2 = std::min(x_grid - 1, xmax + enlarge);
       const int regionY1 = std::max(0, ymin - enlarge);
       const int regionY2 = std::min(y_grid_ - 1, ymax + enlarge);
+      if (scratch.check_guard_env
+          && (regionX1 < scratch.guard_x1 || regionX2 > scratch.guard_x2
+              || regionY1 < scratch.guard_y1 || regionY2 > scratch.guard_y2)) {
+        scratch.envelope_escaped = true;
+        return;
+      }
 
       bool n1Shift = false;
       bool n2Shift = false;

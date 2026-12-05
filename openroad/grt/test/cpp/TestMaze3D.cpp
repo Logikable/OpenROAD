@@ -27,6 +27,53 @@ namespace grt {
 class Maze3DTestPeer
 {
  public:
+  static Maze3DNetEnvelope computeEnvelope(const FastRouteCore& router,
+                                           int net_id,
+                                           int expand,
+                                           int ripup_lb,
+                                           int ripup_ub)
+  {
+    return router.computeMaze3DNetEnvelope(
+        router.sttrees_[net_id], expand, ripup_lb, ripup_ub);
+  }
+
+  static bool routeNetWithGuardAndRollback(FastRouteCore& router,
+                                           int net_id,
+                                           int expand,
+                                           int ripup_lb,
+                                           int ripup_ub,
+                                           const Maze3DNetEnvelope& guard)
+  {
+    const Maze3DViaCosts via_costs = router.computeMaze3DViaCosts();
+    Maze3DScratch scratch;
+    scratch.num_layers = router.num_layers_;
+    scratch.big_int = router.BIG_INT;
+    scratch.wire_step_cost.resize(router.num_layers_);
+    std::vector<PendingGraphUpdate> updates;
+    scratch.pending_updates = &updates;
+    scratch.check_guard_env = true;
+    scratch.envelope_escaped = false;
+    scratch.guard_x1 = guard.x1;
+    scratch.guard_x2 = guard.x2;
+    scratch.guard_y1 = guard.y1;
+    scratch.guard_y2 = guard.y2;
+    const StTree saved_tree = router.sttrees_[net_id];
+    bool recovered = false;
+    router.mazeRouteNet3D(net_id,
+                          expand,
+                          ripup_lb,
+                          ripup_ub,
+                          /*max_reroute_iter=*/0,
+                          via_costs,
+                          scratch,
+                          recovered);
+    if (scratch.envelope_escaped) {
+      router.rollbackMaze3DUpdates(updates);
+      router.sttrees_[net_id] = saved_tree;
+    }
+    return scratch.envelope_escaped;
+  }
+
   static void setViaCost(FastRouteCore& router, int cost)
   {
     router.via_cost_ = cost;
@@ -812,6 +859,36 @@ TEST_F(Maze3DTest, LargeRegionDecodeExceedsInt16)
   EXPECT_GE(grids3.back().y, 198);
   EXPECT_LE(grids3.back().y, 199);
   EXPECT_EQ(big_router.totalOverflow(), 0);
+}
+
+TEST_F(Maze3DTest, EnvelopeBoundsAndEscapeRollbackRestoreExactUsage)
+{
+  const int net = addDetourNet("env_net", -1.0f);
+  const auto env = Maze3DTestPeer::computeEnvelope(*router_, net, 3, 0, 10);
+  EXPECT_TRUE(env.active);
+  EXPECT_EQ(env.x1, 0);
+  EXPECT_EQ(env.x2, kXGrid - 1);
+  EXPECT_EQ(env.y1, 0);
+  EXPECT_EQ(env.y2, kYGrid - 1);
+
+  const auto inactive
+      = Maze3DTestPeer::computeEnvelope(*router_, net, 3, 10, 20);
+  EXPECT_FALSE(inactive.active);
+
+  const auto usage_before = Maze3DTestPeer::getUsage(*router_);
+  const StTree tree_before = tree(net);
+  // Tight guard box smaller than the net's unclamped search region triggers
+  // escape detection before resetRegion and rolls back 3D usage cleanly.
+  Maze3DNetEnvelope tight_guard{
+      .x1 = 0, .x2 = 1, .y1 = 2, .y2 = 2, .active = true};
+  EXPECT_TRUE(Maze3DTestPeer::routeNetWithGuardAndRollback(*router_,
+                                                           net,
+                                                           /*expand=*/3,
+                                                           /*ripup_lb=*/0,
+                                                           /*ripup_ub=*/10,
+                                                           tight_guard));
+  EXPECT_EQ(Maze3DTestPeer::getUsage(*router_), usage_before);
+  expectRoute(net, tree_before.edges[0].route.grids);
 }
 
 }  // namespace
