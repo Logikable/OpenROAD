@@ -74,6 +74,16 @@ class Maze3DTestPeer
     return scratch.envelope_escaped;
   }
 
+  static Maze3DDag buildDag(const FastRouteCore& router,
+                            const std::vector<int>& active,
+                            int expand,
+                            int ripup_lb,
+                            int ripup_ub)
+  {
+    return router.buildMaze3DDag(
+        active, 0, static_cast<int>(active.size()), expand, ripup_lb, ripup_ub);
+  }
+
   static void setViaCost(FastRouteCore& router, int cost)
   {
     router.via_cost_ = cost;
@@ -889,6 +899,18 @@ TEST_F(Maze3DTest, EnvelopeBoundsAndEscapeRollbackRestoreExactUsage)
                                                            tight_guard));
   EXPECT_EQ(Maze3DTestPeer::getUsage(*router_), usage_before);
   expectRoute(net, tree_before.edges[0].route.grids);
+}
+
+TEST_F(Maze3DTest, CoarseDagOrdersOverlappingNets)
+{
+  const int net0 = addDetourNet("dag_n0", -1.0f);
+  const int net1 = addDetourNet("dag_n1", -1.0f);
+  const auto dag = Maze3DTestPeer::buildDag(*router_, {net0, net1}, 3, 0, 10);
+  ASSERT_EQ(dag.in_degree.size(), 2U);
+  EXPECT_EQ(dag.in_degree[0].load(), 0);
+  EXPECT_EQ(dag.in_degree[1].load(), 1);
+  ASSERT_EQ(dag.adj_head[1] - dag.adj_head[0], 1);
+  EXPECT_EQ(dag.adj_targets[dag.adj_head[0]], 1);
 }
 
 }  // namespace

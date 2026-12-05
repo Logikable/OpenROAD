@@ -2,6 +2,9 @@
 // Copyright (c) 2018-2025, The OpenROAD Authors
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -754,6 +757,91 @@ void FastRouteCore::rollbackMaze3DUpdates(
                      : h_edges_3D_[update.layer][update.y][update.x];
     edge.usage -= update.delta_3d;
   }
+}
+
+Maze3DDag FastRouteCore::buildMaze3DDag(const std::vector<int>& active,
+                                        const int w_start,
+                                        const int w_len,
+                                        const int expand,
+                                        const int ripupTHlb,
+                                        const int ripupTHub) const
+{
+  constexpr int kMaze3DCoarseGrid = 64;
+  constexpr int kEstimatedDagEdgesPerNet = 4;
+
+  Maze3DDag dag;
+  dag.in_degree = std::vector<std::atomic<int>>(w_len);
+  dag.adj_head.assign(w_len + 1, 0);
+  dag.envelopes.resize(w_len);
+
+  std::array<int, static_cast<size_t>(kMaze3DCoarseGrid) * kMaze3DCoarseGrid>
+      last_owner;
+  last_owner.fill(-1);
+  std::array<uint64_t, kMaze3DCoarseGrid> net_cells{};
+  std::vector<int> seen_stamp(w_len, -1);
+  std::vector<int> out_count(w_len, 0);
+  std::vector<std::pair<int, int>> raw_edges;
+  raw_edges.reserve(static_cast<size_t>(w_len) * kEstimatedDagEdgesPerNet);
+
+  for (int i = 0; i < w_len; i++) {
+    const Maze3DNetEnvelope env = computeMaze3DNetEnvelope(
+        sttrees_[active[w_start + i]], expand, ripupTHlb, ripupTHub);
+    dag.envelopes[i] = env;
+    int min_cy = kMaze3DCoarseGrid;
+    int max_cy = -1;
+    if (env.active) {
+      const int cx1 = std::min(kMaze3DCoarseGrid - 1,
+                               env.x1 * kMaze3DCoarseGrid / x_grid_);
+      const int cx2 = std::min(kMaze3DCoarseGrid - 1,
+                               env.x2 * kMaze3DCoarseGrid / x_grid_);
+      const int cy1 = std::min(kMaze3DCoarseGrid - 1,
+                               env.y1 * kMaze3DCoarseGrid / y_grid_);
+      const int cy2 = std::min(kMaze3DCoarseGrid - 1,
+                               env.y2 * kMaze3DCoarseGrid / y_grid_);
+      const uint64_t mask
+          = (cx2 - cx1 == kMaze3DCoarseGrid - 1)
+                ? ~uint64_t{0}
+                : (((uint64_t{1} << static_cast<unsigned>(cx2 - cx1 + 1)) - 1)
+                   << static_cast<unsigned>(cx1));
+      for (int cy = cy1; cy <= cy2; cy++) {
+        net_cells[cy] |= mask;
+      }
+      min_cy = cy1;
+      max_cy = cy2;
+    }
+    int in_degree = 0;
+    for (int cy = min_cy; cy <= max_cy; cy++) {
+      const int row_base = cy * kMaze3DCoarseGrid;
+      uint64_t row_mask = net_cells[cy];
+      net_cells[cy] = 0;
+      while (row_mask != 0) {
+        const int cx = std::countr_zero(row_mask);
+        row_mask &= row_mask - 1;
+        const int parent = last_owner[row_base + cx];
+        if (parent >= 0 && seen_stamp[parent] != i) {
+          seen_stamp[parent] = i;
+          raw_edges.emplace_back(parent, i);
+          in_degree++;
+          out_count[parent]++;
+        }
+        last_owner[row_base + cx] = i;
+      }
+    }
+    dag.in_degree[i].store(in_degree, std::memory_order_relaxed);
+    if (in_degree == 0) {
+      dag.ready.push(i);
+    }
+  }
+  for (int i = 0; i < w_len; i++) {
+    dag.adj_head[i + 1] = dag.adj_head[i] + out_count[i];
+  }
+  std::vector<int> adj_cursor(dag.adj_head.begin(),
+                              dag.adj_head.begin() + w_len);
+  dag.adj_targets.resize(raw_edges.size());
+  for (const auto& [parent, child] : raw_edges) {
+    dag.adj_targets[adj_cursor[parent]++] = child;
+  }
+  return dag;
 }
 
 Maze3DViaCosts FastRouteCore::computeMaze3DViaCosts()

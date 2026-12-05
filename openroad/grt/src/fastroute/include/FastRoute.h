@@ -4,9 +4,12 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -220,6 +223,17 @@ struct Maze3DNetEnvelope
   int y1 = 0;
   int y2 = -1;
   bool active = false;
+};
+
+// Coarse spatial dependency DAG over a window of active nets for parallel 3D
+// maze scheduling.
+struct Maze3DDag
+{
+  std::vector<std::atomic<int>> in_degree;
+  std::priority_queue<int, std::vector<int>, std::greater<int>> ready;
+  std::vector<int> adj_head;
+  std::vector<int> adj_targets;
+  std::vector<Maze3DNetEnvelope> envelopes;
 };
 
 // Precomputed layer-to-layer via costs and reference wire resistance for a 3D
@@ -747,6 +761,14 @@ class FastRouteCore
                                              int expand,
                                              int ripupTHlb,
                                              int ripupTHub) const;
+  // Projects active[w_start .. w_start+w_len) onto a 64x64 coarse grid and
+  // builds a dependency DAG preserving serial order across overlapping regions.
+  Maze3DDag buildMaze3DDag(const std::vector<int>& active,
+                           int w_start,
+                           int w_len,
+                           int expand,
+                           int ripupTHlb,
+                           int ripupTHub) const;
   // Reverses 3D usage deltas recorded in updates (for exact rollback on
   // envelope escape).
   void rollbackMaze3DUpdates(const std::vector<PendingGraphUpdate>& updates);
