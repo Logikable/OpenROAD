@@ -319,18 +319,16 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
   int moves_count = 0;
   sortByNegotiationOrder(activeCells);
 
+  const bool run_parallel = effectiveThreads() > 1 && !debug_observer_
+                            && !logger_->debugCheck(utl::DPL, "negotiation", 2)
+                            && activeCells.size() >= 64;
+  if (run_parallel) {
+    moves_count = negotiationIterParallel(activeCells, iter);
+  }
   for (int idx : activeCells) {
-    if (cells_[idx].fixed) {
+    if (run_parallel || !tryMoveCellSerial(idx, iter)) {
       continue;
     }
-    // Isolation point: skip legal cells during phase 2.
-    if (iter >= kIsolationPt
-        && (isCellDirty(idx) ? isCellLegal(idx) : cells_[idx].legal)) {
-      continue;
-    }
-    ripUp(idx);
-    const auto [bx, by] = findBestLocation(idx, iter);
-    place(idx, bx, by);
     moves_count++;
     debugPrint(logger_,
                utl::DPL,
@@ -340,8 +338,8 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
                iter,
                cells_[idx].db_inst->getName(),
                moves_count,
-               bx,
-               by);
+               cells_[idx].x,
+               cells_[idx].y);
   }
 
   // Re-sync the DPL pixel grid before checking violations.  During the
@@ -532,6 +530,134 @@ bool NegotiationLegalizer::tryMoveCellSerial(const int cell_idx, const int iter)
   const auto [bx, by] = findBestLocation(cell_idx, iter);
   place(cell_idx, bx, by);
   return true;
+}
+
+int NegotiationLegalizer::runSpeculativeRange(
+    const std::vector<int>& activeCells,
+    const int begin,
+    const int end,
+    const int iter)
+{
+  const int threads = effectiveThreads();
+  if (commit_tile_stamp_.size() != dirty_tile_gen_.size()) {
+    commit_tile_stamp_.assign(dirty_tile_gen_.size(), 0);
+    commit_stamp_ = 0;
+  }
+  struct SpecResult
+  {
+    int bx{0}, by{0};
+    TileBox box;
+    bool skip{true};
+  };
+  constexpr int kChunkSize = 256;
+  std::vector<SpecResult> results(kChunkSize);
+  int moves = 0;
+
+  for (int start = begin; start < end; start += kChunkSize) {
+    const int stop = std::min(end, start + kChunkSize);
+    const int len = stop - start;
+    if (len < 32) {
+      for (int pos = start; pos < stop; ++pos) {
+        moves += tryMoveCellSerial(activeCells[pos], iter) ? 1 : 0;
+      }
+      continue;
+    }
+    const int pthreads = std::min(threads, std::max(1, len / 4));
+#pragma omp parallel for num_threads(pthreads) if (pthreads > 1) \
+    schedule(guided, 4)
+    for (int k = 0; k < len; ++k) {
+      const int idx = activeCells[start + k];
+      const NegCell& c = cells_[idx];
+      SpecResult& r = results[k];
+      if (c.fixed) {
+        r = SpecResult{};
+        continue;
+      }
+      r.skip = iter >= kIsolationPt
+               && (isCellDirty(idx) ? isCellLegal(idx) : c.legal);
+      ReadBounds rb;
+      if (!r.skip) {
+        std::tie(r.bx, r.by) = findBestLocation(idx, iter, &rb, true);
+      }
+      r.box = computeReadTileBox(c, r.skip ? nullptr : &rb);
+    }
+
+    if (++commit_stamp_ == 0) {
+      std::ranges::fill(commit_tile_stamp_, 0);
+      commit_stamp_ = 1;
+    }
+    for (int k = 0; k < len; ++k) {
+      const int idx = activeCells[start + k];
+      if (cells_[idx].fixed) {
+        continue;
+      }
+      const SpecResult& r = results[k];
+      const int old_x = cells_[idx].x;
+      const int old_y = cells_[idx].y;
+      bool moved = false;
+      if (hasTileConflict(commit_tile_stamp_, r.box, commit_stamp_)) {
+        moved = tryMoveCellSerial(idx, iter);
+      } else if (!r.skip) {
+        ripUp(idx);
+        place(idx, r.bx, r.by);
+        moved = true;
+      }
+      if (moved) {
+        ++moves;
+        stampFootprintTiles(
+            commit_tile_stamp_, idx, old_x, old_y, commit_stamp_);
+        if (cells_[idx].x != old_x || cells_[idx].y != old_y) {
+          stampFootprintTiles(commit_tile_stamp_,
+                              idx,
+                              cells_[idx].x,
+                              cells_[idx].y,
+                              commit_stamp_);
+        }
+      }
+    }
+  }
+  return moves;
+}
+
+int NegotiationLegalizer::negotiationIterParallel(
+    const std::vector<int>& activeCells,
+    const int iter)
+{
+  const int n = static_cast<int>(activeCells.size());
+  if (iter < kIsolationPt) {
+    return runSpeculativeRange(activeCells, 0, n, iter);
+  }
+  int prefix_end = 0;
+  while (prefix_end < n
+         && (cells_[activeCells[prefix_end]].fixed
+             || !cells_[activeCells[prefix_end]].legal)) {
+    ++prefix_end;
+  }
+  int moves = runSpeculativeRange(activeCells, 0, prefix_end, iter);
+  for (int pos = prefix_end; pos < n;) {
+    const int idx = activeCells[pos];
+    if (cells_[idx].fixed || (!isCellDirty(idx) && cells_[idx].legal)) {
+      ++pos;
+      continue;
+    }
+    const int look_end = std::min(n, pos + 2048);
+    int active_in_win = 0;
+    for (int p = pos; p < look_end; ++p) {
+      const int cidx = activeCells[p];
+      if (!cells_[cidx].fixed && (isCellDirty(cidx) || !cells_[cidx].legal)) {
+        ++active_in_win;
+      }
+    }
+    if (active_in_win >= 24) {
+      moves += runSpeculativeRange(activeCells, pos, look_end, iter);
+    } else {
+      for (int p = pos; p < look_end; ++p) {
+        moves += tryMoveCellSerial(activeCells[p], iter) ? 1 : 0;
+      }
+    }
+    pos = look_end;
+  }
+  return moves;
 }
 
 void NegotiationLegalizer::ripUp(int cell_idx)

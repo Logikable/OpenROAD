@@ -253,6 +253,11 @@ class NegotiationLegalizer
     int tx1{-1};
     int ty1{-1};
   };
+  int negotiationIterParallel(const std::vector<int>& activeCells, int iter);
+  int runSpeculativeRange(const std::vector<int>& activeCells,
+                          int begin,
+                          int end,
+                          int iter);
   [[nodiscard]] TileBox computeReadTileBox(const NegCell& cell,
                                            const ReadBounds* rb) const;
   [[nodiscard]] bool hasTileConflict(const std::vector<uint32_t>& tile_stamps,
@@ -448,6 +453,8 @@ class NegotiationLegalizer
   int drc_halo_dbu_y_{0};
   uint32_t dirty_gen_{1};
   std::vector<uint32_t> dirty_tile_gen_;
+  std::vector<uint32_t> commit_tile_stamp_;
+  uint32_t commit_stamp_{0};
 
   int current_iter_{0};  // updated at the start of each negotiationIter call
 
