@@ -27,6 +27,11 @@ namespace grt {
 class Maze3DTestPeer
 {
  public:
+  static int lastMaze3DRollbacks(const FastRouteCore& router)
+  {
+    return router.last_maze3d_rollbacks_;
+  }
+
   static Maze3DNetEnvelope computeEnvelope(const FastRouteCore& router,
                                            int net_id,
                                            int expand,
@@ -911,6 +916,356 @@ TEST_F(Maze3DTest, CoarseDagOrdersOverlappingNets)
   EXPECT_EQ(dag.in_degree[1].load(), 1);
   ASSERT_EQ(dag.adj_head[1] - dag.adj_head[0], 1);
   EXPECT_EQ(dag.adj_targets[dag.adj_head[0]], 1);
+}
+
+TEST_F(Maze3DTest, ParallelMultiPinSteinerShiftMatchesSingleThread)
+{
+  auto run = [&](const int threads) {
+    auto* block = odb::dbBlock::create(block_, "par_blk");
+    FastRouteCore router(
+        db_.get(), &logger_, &registry_, &stt_builder_, nullptr);
+    router.setTileSize(100);
+    router.setGridsAndLayers(16, 16, 2);
+    router.addLayerDirection(0, odb::dbTechLayerDir::HORIZONTAL);
+    router.addLayerDirection(1, odb::dbTechLayerDir::VERTICAL);
+    router.initEdges();
+    router.initAuxVar();
+    router.setIncrementalGrt(true);
+    router.setNumThreads(threads);
+    Maze3DTestPeer::setViaCost(router, 1);
+    for (int y = 0; y < 16; y++) {
+      for (int x = 0; x < 15; x++) {
+        router.setEdgeCapacity(x, y, x + 1, y, 1, 10);
+      }
+    }
+    for (int y = 0; y < 15; y++) {
+      for (int x = 0; x < 16; x++) {
+        router.setEdgeCapacity(x, y, x, y + 1, 2, 10);
+      }
+    }
+    std::vector<int> net_ids;
+    auto add_quad = [&](const char* name, const int ox, const int oy) {
+      auto make_pt = [](const int x, const int y, const int layer) -> GPoint3D {
+        return {static_cast<int16_t>(x),
+                static_cast<int16_t>(y),
+                static_cast<int16_t>(layer)};
+      };
+      auto* db_net = odb::dbNet::create(block, name);
+      FrNet* fr_net
+          = router.addNet(db_net, false, false, 0, 1, 0, 1, 0, nullptr);
+      int net_id = 0;
+      bool exists = false;
+      router.getNetId(db_net, net_id, exists);
+      const std::vector<GPoint3D> pins{make_pt(ox, oy + 1, 0),
+                                       make_pt(ox + 2, oy, 0),
+                                       make_pt(ox + 2, oy + 2, 0)};
+      for (const auto& pin : pins) {
+        fr_net->addPin(pin.x, pin.y, pin.layer);
+      }
+      StTree tree;
+      tree.num_terminals = 3;
+      const std::vector<GPoint3D> pts{
+          pins[0], pins[1], pins[2], make_pt(ox + 1, oy + 1, 0)};
+      for (int i = 0; i < 4; i++) {
+        if (i < 3) {
+          tree.node_to_pin_idx[i] = i;
+        }
+        TreeNode node{};
+        node.x = pts[i].x;
+        node.y = pts[i].y;
+        node.stackAlias = i;
+        node.assigned = true;
+        std::ranges::fill(node.nbr, -1);
+        std::ranges::fill(node.edge, -1);
+        node.botL = pts[i].layer;
+        node.topL = pts[i].layer;
+        tree.nodes.push_back(node);
+      }
+      const std::vector<RoutedEdge> edges{
+          {0, 3, {make_pt(ox, oy + 1, 0), make_pt(ox + 1, oy + 1, 0)}},
+          {3,
+           1,
+           {make_pt(ox + 1, oy + 1, 0),
+            make_pt(ox + 2, oy + 1, 0),
+            make_pt(ox + 2, oy + 1, 1),
+            make_pt(ox + 2, oy, 1),
+            make_pt(ox + 2, oy, 0)}},
+          {3,
+           2,
+           {make_pt(ox + 1, oy + 1, 0),
+            make_pt(ox + 1, oy + 1, 1),
+            make_pt(ox + 1, oy + 2, 1),
+            make_pt(ox + 1, oy + 2, 0),
+            make_pt(ox + 2, oy + 2, 0)}}};
+      for (const auto& routed_edge : edges) {
+        const int edge_id = static_cast<int>(tree.edges.size());
+        TreeEdge edge;
+        edge.n1 = routed_edge.n1;
+        edge.n1a = routed_edge.n1;
+        edge.n2 = routed_edge.n2;
+        edge.n2a = routed_edge.n2;
+        edge.assigned = true;
+        edge.len
+            = std::abs(routed_edge.grids.front().x - routed_edge.grids.back().x)
+              + std::abs(routed_edge.grids.front().y
+                         - routed_edge.grids.back().y);
+        edge.route.type = RouteType::MazeRoute;
+        edge.route.grids = routed_edge.grids;
+        edge.route.routelen = static_cast<int>(routed_edge.grids.size()) - 1;
+        for (const int vertex_id : {edge.n1, edge.n2}) {
+          auto& node = tree.nodes[vertex_id];
+          const int layer = vertex_id == edge.n1
+                                ? routed_edge.grids.front().layer
+                                : routed_edge.grids.back().layer;
+          node.nbr[node.nbr_count] = vertex_id == edge.n1 ? edge.n2 : edge.n1;
+          node.edge[node.nbr_count++] = edge_id;
+          node.eID[node.conCNT] = edge_id;
+          node.heights[node.conCNT++] = layer;
+        }
+        for (int i = 0; i < edge.route.routelen; i++) {
+          const auto& pt_a = routed_edge.grids[i];
+          const auto& pt_b = routed_edge.grids[i + 1];
+          if (pt_a.layer == pt_b.layer) {
+            router.updateEdge2DAnd3DUsage(std::min(pt_a.x, pt_b.x),
+                                          std::min(pt_a.y, pt_b.y),
+                                          std::max(pt_a.x, pt_b.x),
+                                          std::max(pt_a.y, pt_b.y),
+                                          pt_a.layer + 1,
+                                          1,
+                                          db_net);
+          }
+        }
+        tree.edges.push_back(std::move(edge));
+      }
+      Maze3DTestPeer::setTree(router, net_id, std::move(tree));
+      router.addAdjustment(ox + 1, oy + 1, ox + 2, oy + 1, 1, 0, true);
+      net_ids.push_back(net_id);
+    };
+    add_quad("q0", 0, 0);
+    add_quad("q1", 12, 0);
+    add_quad("q2", 0, 12);
+    add_quad("q3", 12, 12);
+    add_quad("q4", 6, 6);
+    add_quad("q5", 6, 6);
+    add_quad("q6", 0, 0);
+    add_quad("q7", 12, 12);
+    add_quad("skip0", 0, 6);
+    Maze3DTestPeer::route(router, net_ids);
+    std::vector<std::vector<GPoint3D>> routes;
+    for (int k = 0; k < 8; k++) {
+      for (const auto& edge :
+           Maze3DTestPeer::getTree(router, net_ids[k]).edges) {
+        routes.push_back(edge.route.grids);
+      }
+    }
+    const int rollbacks = Maze3DTestPeer::lastMaze3DRollbacks(router);
+    block->destroy(block);
+    return std::tuple{
+        Maze3DTestPeer::getUsage(router), std::move(routes), rollbacks};
+  };
+  const auto [usage_1t, routes_1t, rollbacks_1t] = run(1);
+  const auto [usage_4t, routes_4t, rollbacks_4t] = run(4);
+  EXPECT_EQ(rollbacks_1t, 0);
+  EXPECT_EQ(rollbacks_4t, 0);
+  EXPECT_EQ(usage_4t, usage_1t);
+  ASSERT_EQ(routes_4t.size(), routes_1t.size());
+  for (size_t i = 0; i < routes_1t.size(); i++) {
+    ASSERT_EQ(routes_4t[i].size(), routes_1t[i].size());
+    for (size_t j = 0; j < routes_1t[i].size(); j++) {
+      EXPECT_EQ(routes_4t[i][j].x, routes_1t[i][j].x);
+      EXPECT_EQ(routes_4t[i][j].y, routes_1t[i][j].y);
+      EXPECT_EQ(routes_4t[i][j].layer, routes_1t[i][j].layer);
+    }
+  }
+}
+
+TEST_F(Maze3DTest, ParallelEnvelopeEscapeRollbackMatchesSingleThread)
+{
+  // Exercise a multi-pin net whose Steiner shift pushes a subsequent edge's
+  // unclamped search box past its optimistic (expand + 1) envelope while other
+  // disjoint nets run concurrently, verifying exact rollback and serial replay.
+  auto run = [&](const int threads) {
+    auto* block = odb::dbBlock::create(block_, "rollback_blk");
+    FastRouteCore router(
+        db_.get(), &logger_, &registry_, &stt_builder_, nullptr);
+    router.setTileSize(100);
+    router.setGridsAndLayers(24, 24, 2);
+    router.addLayerDirection(0, odb::dbTechLayerDir::HORIZONTAL);
+    router.addLayerDirection(1, odb::dbTechLayerDir::VERTICAL);
+    router.initEdges();
+    router.initAuxVar();
+    router.setIncrementalGrt(true);
+    router.setNumThreads(threads);
+    Maze3DTestPeer::setViaCost(router, 1);
+    for (int y = 0; y < 24; y++) {
+      for (int x = 0; x < 23; x++) {
+        router.setEdgeCapacity(x, y, x + 1, y, 1, 10);
+      }
+    }
+    for (int y = 0; y < 23; y++) {
+      for (int x = 0; x < 24; x++) {
+        router.setEdgeCapacity(x, y, x, y + 1, 2, 10);
+      }
+    }
+    auto make_pt = [](const int x, const int y, const int layer) -> GPoint3D {
+      return {static_cast<int16_t>(x),
+              static_cast<int16_t>(y),
+              static_cast<int16_t>(layer)};
+    };
+    auto add_custom_net = [&](const char* name,
+                              const std::vector<GPoint3D>& pins,
+                              const std::vector<GPoint3D>& pts,
+                              const std::vector<RoutedEdge>& edges) {
+      auto* db_net = odb::dbNet::create(block, name);
+      FrNet* fr_net
+          = router.addNet(db_net, false, false, 0, 1, 0, 1, 0, nullptr);
+      int net_id = 0;
+      bool exists = false;
+      router.getNetId(db_net, net_id, exists);
+      for (const auto& pin : pins) {
+        fr_net->addPin(pin.x, pin.y, pin.layer);
+      }
+      StTree tree;
+      tree.num_terminals = static_cast<int>(pins.size());
+      for (int i = 0; i < static_cast<int>(pts.size()); i++) {
+        if (i < tree.num_terminals) {
+          tree.node_to_pin_idx[i] = i;
+        }
+        TreeNode node{};
+        node.x = pts[i].x;
+        node.y = pts[i].y;
+        node.stackAlias = i;
+        node.assigned = true;
+        std::ranges::fill(node.nbr, -1);
+        std::ranges::fill(node.edge, -1);
+        node.botL = pts[i].layer;
+        node.topL = pts[i].layer;
+        tree.nodes.push_back(node);
+      }
+      for (const auto& routed_edge : edges) {
+        const int edge_id = static_cast<int>(tree.edges.size());
+        TreeEdge edge;
+        edge.n1 = routed_edge.n1;
+        edge.n1a = routed_edge.n1;
+        edge.n2 = routed_edge.n2;
+        edge.n2a = routed_edge.n2;
+        edge.assigned = true;
+        edge.len
+            = std::abs(routed_edge.grids.front().x - routed_edge.grids.back().x)
+              + std::abs(routed_edge.grids.front().y
+                         - routed_edge.grids.back().y);
+        edge.route.type = RouteType::MazeRoute;
+        edge.route.grids = routed_edge.grids;
+        edge.route.routelen = static_cast<int>(routed_edge.grids.size()) - 1;
+        for (const int vertex_id : {edge.n1, edge.n2}) {
+          auto& node = tree.nodes[vertex_id];
+          const int layer = vertex_id == edge.n1
+                                ? routed_edge.grids.front().layer
+                                : routed_edge.grids.back().layer;
+          node.nbr[node.nbr_count] = vertex_id == edge.n1 ? edge.n2 : edge.n1;
+          node.edge[node.nbr_count++] = edge_id;
+          node.eID[node.conCNT] = edge_id;
+          node.heights[node.conCNT++] = layer;
+        }
+        for (int i = 0; i < edge.route.routelen; i++) {
+          const auto& pt_a = routed_edge.grids[i];
+          const auto& pt_b = routed_edge.grids[i + 1];
+          if (pt_a.layer == pt_b.layer) {
+            router.updateEdge2DAnd3DUsage(std::min(pt_a.x, pt_b.x),
+                                          std::min(pt_a.y, pt_b.y),
+                                          std::max(pt_a.x, pt_b.x),
+                                          std::max(pt_a.y, pt_b.y),
+                                          pt_a.layer + 1,
+                                          1,
+                                          db_net);
+          }
+        }
+        tree.edges.push_back(std::move(edge));
+      }
+      Maze3DTestPeer::setTree(router, net_id, std::move(tree));
+      return net_id;
+    };
+
+    // Multi-pin net in [10, 11] x [10, 12] (expand=3 => env.x1=6):
+    // Block vertical edges at x=8..14 on y=10..11 and y=11..12 so:
+    // - edge 0 ((10,10)-(10,11)) detours via (7,10)->(7,11)->(10,11);
+    // - edge 1 ((10,11)-(10,12)) connects (10,12)->(7,12)->(7,11) on edge 0,
+    //   shifting Steiner node 3 to (7,11);
+    // - edge 2 ((7,11)-(11,11)) has xmin=7, enlarge=3 => regionX1=4 < env.x1=6,
+    //   triggering envelope escape, rollback, and exact serial replay.
+    const std::vector<GPoint3D> m_pins{
+        make_pt(10, 10, 0), make_pt(10, 12, 0), make_pt(11, 11, 0)};
+    const std::vector<GPoint3D> m_pts{
+        m_pins[0], m_pins[1], m_pins[2], make_pt(10, 11, 0)};
+    const std::vector<RoutedEdge> m_edges{
+        {0,
+         3,
+         {make_pt(10, 10, 0),
+          make_pt(10, 10, 1),
+          make_pt(10, 11, 1),
+          make_pt(10, 11, 0)}},
+        {3,
+         1,
+         {make_pt(10, 11, 0),
+          make_pt(10, 11, 1),
+          make_pt(10, 12, 1),
+          make_pt(10, 12, 0)}},
+        {3, 2, {make_pt(10, 11, 0), make_pt(11, 11, 0)}}};
+    const int n_multi = add_custom_net("multi", m_pins, m_pts, m_edges);
+    for (int x = 8; x <= 14; x++) {
+      router.addAdjustment(x, 10, x, 11, 2, 0, true);
+      router.addAdjustment(x, 11, x, 12, 2, 0, true);
+    }
+    // Disjoint concurrent 2-pin nets in other quadrants + a post-order net near
+    // x=4..6 whose edge usage would collide if rollback failed.
+    auto add_two_pin = [&](const char* name, int x1, int y1, int x2, int y2) {
+      std::vector<GPoint3D> g{make_pt(x1, y1, 0)};
+      for (int x = x1 + 1; x <= x2; x++) {
+        g.push_back(make_pt(x, y1, 0));
+      }
+      g.push_back(make_pt(x2, y1, 1));
+      for (int y = y1 + 1; y <= y2; y++) {
+        g.push_back(make_pt(x2, y, 1));
+      }
+      g.push_back(make_pt(x2, y2, 0));
+      return add_custom_net(name,
+                            {make_pt(x1, y1, 0), make_pt(x2, y2, 0)},
+                            {make_pt(x1, y1, 0), make_pt(x2, y2, 0)},
+                            {{0, 1, g}});
+    };
+    const int n_far1 = add_two_pin("far1", 0, 0, 2, 2);
+    const int n_far2 = add_two_pin("far2", 18, 18, 21, 21);
+    const int n_far3 = add_two_pin("far3", 18, 0, 21, 2);
+    const int n_near = add_two_pin("near", 4, 10, 6, 12);
+    const int n_pad = add_two_pin("pad", 0, 18, 2, 20);
+    const std::vector<int> net_ids{
+        n_multi, n_far1, n_far2, n_far3, n_near, n_pad};
+    Maze3DTestPeer::route(router, net_ids);
+    std::vector<std::vector<GPoint3D>> routes;
+    for (const int id : net_ids) {
+      for (const auto& edge : Maze3DTestPeer::getTree(router, id).edges) {
+        routes.push_back(edge.route.grids);
+      }
+    }
+    const int rollbacks = Maze3DTestPeer::lastMaze3DRollbacks(router);
+    block->destroy(block);
+    return std::tuple{
+        Maze3DTestPeer::getUsage(router), std::move(routes), rollbacks};
+  };
+  const auto [usage_1t, routes_1t, rollbacks_1t] = run(1);
+  const auto [usage_4t, routes_4t, rollbacks_4t] = run(4);
+  EXPECT_EQ(rollbacks_1t, 0);
+  EXPECT_GE(rollbacks_4t, 1);
+  EXPECT_EQ(usage_4t, usage_1t);
+  ASSERT_EQ(routes_4t.size(), routes_1t.size());
+  for (size_t i = 0; i < routes_1t.size(); i++) {
+    ASSERT_EQ(routes_4t[i].size(), routes_1t[i].size());
+    for (size_t j = 0; j < routes_1t[i].size(); j++) {
+      EXPECT_EQ(routes_4t[i][j].x, routes_1t[i][j].x);
+      EXPECT_EQ(routes_4t[i][j].y, routes_1t[i][j].y);
+      EXPECT_EQ(routes_4t[i][j].layer, routes_1t[i][j].layer);
+    }
+  }
 }
 
 }  // namespace

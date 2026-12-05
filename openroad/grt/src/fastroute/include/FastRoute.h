@@ -769,6 +769,16 @@ class FastRouteCore
                            int expand,
                            int ripupTHlb,
                            int ripupTHub) const;
+  // Executes 3D maze routing over active nets in parallel via windowed coarse
+  // spatial dependency DAGs, rolling back and replaying a window serially on
+  // envelope escape. Returns the number of nets with recovered edges.
+  int runMaze3DParallel(const std::vector<int>& active,
+                        int expand,
+                        int ripupTHlb,
+                        int ripupTHub,
+                        int max_reroute_iter,
+                        const Maze3DViaCosts& via_costs,
+                        std::vector<Maze3DScratch>& scratches);
   // Reverses 3D usage deltas recorded in updates (for exact rollback on
   // envelope escape).
   void rollbackMaze3DUpdates(const std::vector<PendingGraphUpdate>& updates);
@@ -1226,6 +1236,7 @@ class FastRouteCore
   bool snapshot_cleanup_active_ = false;
   bool has_non_soft_ndr_nets_ = false;
   int detour_penalty_;
+  int last_maze3d_rollbacks_ = 0;
 };
 
 extern const char* getNetName(odb::dbNet* db_net);
