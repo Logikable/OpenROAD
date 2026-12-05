@@ -84,6 +84,9 @@ cc_library(
         "src/infrastructure/architecture.h",
         "src/infrastructure/network.h",
     ],
+    copts = [
+        "-fopenmp",
+    ],
     includes = [
         "include",
         "src",
@@ -103,6 +106,7 @@ cc_library(
         "@boost.tokenizer",
         "@boost.utility",
         "@coin-or-lemon//:lemon",
+        "@openmp",
     ],
 )
 
