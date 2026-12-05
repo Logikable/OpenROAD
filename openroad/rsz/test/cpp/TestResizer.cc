@@ -2301,4 +2301,45 @@ TEST_F(TestResizer, RepairDesignRecomputesCoDriverOnMultiOutputResize)
   EXPECT_EQ(delay_after_rd, delay_fresh);
 }
 
+TEST_F(TestResizer, OrderedLoadPinVerticesParallelMatchesSerial)
+{
+  odb::dbChip* chip = odb::dbChip::create(db_.get(), db_->getTech());
+  block_ = odb::dbBlock::create(chip, "top");
+  block_->setDefUnits(db_->getTech()->getLefUnits());
+  odb::dbMaster* buf_x1 = db_->findMaster("BUF_X1");
+  ASSERT_NE(buf_x1, nullptr);
+
+  odb::dbNet* in_net = odb::dbNet::create(block_, "in");
+  odb::dbBTerm::create(in_net, "in")->setIoType(odb::dbIoType::INPUT);
+
+  // 5000 load pins exceed kMinParallelLoadVertices (4096) and chunk size
+  // (4096).
+  constexpr int kNumBufs = 5000;
+  for (int i = 0; i < kNumBufs; ++i) {
+    const std::string tag = std::to_string((i * 7919) % kNumBufs);
+    odb::dbNet* out_net = odb::dbNet::create(block_, ("n_" + tag).c_str());
+    odb::dbInst* buf
+        = odb::dbInst::create(block_, buf_x1, ("u_buf_" + tag).c_str());
+    buf->findITerm("A")->connect(in_net);
+    buf->findITerm("Z")->connect(out_net);
+  }
+  sta_->postReadDb(db_.get());
+  sta_->postReadDef(block_);
+  sta_->ensureGraph();
+  sta_->ensureLevelized();
+  resizer_.initBlock();
+
+  sta_->setThreadCount(1);
+  const sta::VertexSeq loads_1t = resizer_.orderedLoadPinVertices();
+  ASSERT_GE(loads_1t.size(), static_cast<size_t>(kNumBufs));
+
+  sta_->setThreadCount(4);
+  const sta::VertexSeq loads_4t = resizer_.orderedLoadPinVertices();
+  EXPECT_EQ(loads_1t, loads_4t);
+
+  sta_->setThreadCount(2);
+  const sta::VertexSeq loads_2t = resizer_.orderedLoadPinVertices();
+  EXPECT_EQ(loads_1t, loads_2t);
+}
+
 }  // namespace rsz
