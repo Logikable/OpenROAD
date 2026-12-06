@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -140,6 +141,21 @@ class RepairDesign : sta::dbStaState
       const sta::Vertex* drvr,
       bool resized,
       std::unordered_set<const sta::Vertex*>& dirty_drvrs) const;
+  struct ParallelScreenContext
+  {
+    int max_length = 0;
+    float min_cap_load = 0.0f;
+    bool can_parallel_cap = false;
+    const std::unordered_set<const sta::Vertex*>* dirty_drvrs = nullptr;
+    const std::map<sta::Vertex*, sta::Scene*>* drvr_with_load_slew_viol
+        = nullptr;
+  };
+  // Flush lazy STA caches so parallel level screening executes read-only.
+  void prepareStaForParallelScreen(const sta::Pin* sample_pin) const;
+  // Read-only screening predicate: returns false iff drvr is provably clean.
+  bool driverNeedsSerialRepair(sta::Vertex* drvr,
+                               const ParallelScreenContext& ctx,
+                               sta::ArcDelayCalc* arc_delay_calc) const;
   // Thread-safe read-only equivalent of sta_->checkCapacitance(drvr_pin, ...,
   // max_) using a worker-private ArcDelayCalc. Returns false if checking
   // requires mutating shared parasitics or multi-driver state.
@@ -163,7 +179,7 @@ class RepairDesign : sta::dbStaState
                  sta::Slew& slew,
                  float& limit,
                  float& slack,
-                 const sta::Scene*& corner);
+                 const sta::Scene*& corner) const;
   float bufferInputMaxSlew(sta::LibertyCell* buffer,
                            const sta::Scene* corner) const;
   void repairNet(const BufferedNetPtr& bnet,

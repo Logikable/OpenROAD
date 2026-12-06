@@ -27,6 +27,12 @@ class PreChecks
                       float max_load_slew,
                       const sta::Scene* corner);
   void checkCapLimit(const sta::Pin* drvr_pin);
+  // Ensure the minimum buffer/inverter input capacitance is cached and return
+  // it so read-only parallel checks can validate max_cap limits without
+  // mutating PreChecks state.
+  float minCapLoad();
+  // Validate an already-queried max_cap limit for drvr_pin against minCapLoad.
+  void checkCapLimit(const sta::Pin* drvr_pin, float max_cap);
 
  private:
   utl::Logger* logger_ = nullptr;

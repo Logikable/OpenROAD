@@ -2307,8 +2307,11 @@ class TestRepairDesign : public RepairDesign
 {
  public:
   using RepairDesign::checkCapacitanceReadOnly;
+  using RepairDesign::driverNeedsSerialRepair;
   using RepairDesign::init;
   using RepairDesign::netExceedsMaxWireLength;
+  using RepairDesign::ParallelScreenContext;
+  using RepairDesign::prepareStaForParallelScreen;
   using RepairDesign::RepairDesign;
 };
 
@@ -2396,6 +2399,45 @@ TEST_F(TestResizer, CheckCapacitanceReadOnlyMatchesStaCheckCapacitance)
     }
   }
   EXPECT_GT(checked, 0);
+}
+
+TEST_F(TestResizer, DriverNeedsSerialRepairDetectsDirtyAndCleanDrivers)
+{
+  readDefForTiming("remove_buffers3.def");
+  resizer_.initBlock();
+  ep_.setHWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+  ep_.setVWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+  ep_.estimateParasitics(est::ParasiticsSrc::kPlacement);
+  sta_->updateTiming(true);
+  resizer_.repairDesign(0.0, 0.0, 0.0, false, false, false, false);
+  TestRepairDesign rd(&resizer_);
+  rd.init();
+  std::unique_ptr<sta::ArcDelayCalc> calc(sta_->arcDelayCalc()->copy());
+  std::unordered_set<const sta::Vertex*> dirty;
+  std::map<sta::Vertex*, sta::Scene*> load_viol;
+  TestRepairDesign::ParallelScreenContext ctx{
+      .max_length = 0,
+      .min_cap_load = 0.0f,
+      .can_parallel_cap = true,
+      .dirty_drvrs = &dirty,
+      .drvr_with_load_slew_viol = &load_viol};
+  sta::Vertex* sample = nullptr;
+  for (odb::dbInst* inst : block_->getInsts()) {
+    for (odb::dbITerm* it : inst->getITerms()) {
+      if (it->getIoType() == odb::dbIoType::OUTPUT && it->getNet()) {
+        sample = sta_->graph()->pinDrvrVertex(db_network_->dbToSta(it));
+        break;
+      }
+    }
+    if (sample != nullptr) {
+      break;
+    }
+  }
+  ASSERT_NE(sample, nullptr);
+  rd.prepareStaForParallelScreen(sample->pin());
+  EXPECT_FALSE(rd.driverNeedsSerialRepair(sample, ctx, calc.get()));
+  dirty.insert(sample);
+  EXPECT_TRUE(rd.driverNeedsSerialRepair(sample, ctx, calc.get()));
 }
 
 }  // namespace rsz

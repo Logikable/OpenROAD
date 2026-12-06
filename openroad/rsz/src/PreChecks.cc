@@ -115,7 +115,7 @@ void PreChecks::checkSlewLimit(const sta::Pin* load_pin,
   }
 }
 
-void PreChecks::checkCapLimit(const sta::Pin* drvr_pin)
+float PreChecks::minCapLoad()
 {
   if (!min_cap_load_computed_) {
     min_cap_load_computed_ = true;
@@ -140,19 +140,13 @@ void PreChecks::checkCapLimit(const sta::Pin* drvr_pin)
       update_min_cap(*lib->inverters());
     }
   }
+  return min_cap_load_;
+}
 
-  float cap1, max_cap1, cap_slack1;
-  const Scene* corner1;
-  const RiseFall* tr1;
-  sta_->checkCapacitance(drvr_pin,
-                         sta_->scenes(),
-                         sta::MinMax::max(),
-                         cap1,
-                         max_cap1,
-                         cap_slack1,
-                         tr1,
-                         corner1);
-  if (max_cap1 > 0 && max_cap1 < min_cap_load_) {
+void PreChecks::checkCapLimit(const sta::Pin* drvr_pin, const float max_cap1)
+{
+  const float min_cap_load = minCapLoad();
+  if (max_cap1 > 0 && max_cap1 < min_cap_load) {
     sta::dbNetwork* network = resizer_->dbNetwork();
     const sta::Unit* cap_unit = sta_->units()->capacitanceUnit();
     std::string master_name = "-";
@@ -171,9 +165,29 @@ void PreChecks::checkCapLimit(const sta::Pin* drvr_pin)
         master_name,
         cap_unit->asString(max_cap1),
         cap_unit->scaleAbbreviation(),
-        cap_unit->asString(min_cap_load_),
+        cap_unit->asString(min_cap_load),
         cap_unit->scaleAbbreviation());
   }
+}
+
+void PreChecks::checkCapLimit(const sta::Pin* drvr_pin)
+{
+  minCapLoad();
+
+  float cap1;
+  float max_cap1;
+  float cap_slack1;
+  const Scene* corner1;
+  const RiseFall* tr1;
+  sta_->checkCapacitance(drvr_pin,
+                         sta_->scenes(),
+                         sta::MinMax::max(),
+                         cap1,
+                         max_cap1,
+                         cap_slack1,
+                         tr1,
+                         corner1);
+  checkCapLimit(drvr_pin, max_cap1);
 }
 
 }  // namespace rsz

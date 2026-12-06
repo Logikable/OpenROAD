@@ -1358,6 +1358,91 @@ std::optional<int> steinerSubtreeMaxLoadLength(
 
 }  // namespace
 
+void RepairDesign::prepareStaForParallelScreen(const sta::Pin* sample_pin) const
+{
+  sta_->ensureLevelized();
+  sta_->ensureClkNetwork(sta_->cmdMode());
+  (void) sta_->isConstant(sample_pin, sta_->cmdMode());
+  for (const sta::Scene* scene : sta_->scenes()) {
+    const sta::Mode* mode = scene->mode();
+    sta_->ensureClkNetwork(mode);
+    (void) sta_->isConstant(sample_pin, mode);
+  }
+}
+
+bool RepairDesign::driverNeedsSerialRepair(
+    sta::Vertex* drvr,
+    const ParallelScreenContext& ctx,
+    sta::ArcDelayCalc* arc_delay_calc) const
+{
+  if (ctx.dirty_drvrs->contains(drvr)
+      || ctx.drvr_with_load_slew_viol->contains(drvr)) {
+    return true;
+  }
+  sta::Pin* drvr_pin = drvr->pin();
+  if (drvr_pin == resizer_->debug_pin_) {
+    return true;
+  }
+  sta::Net* net = db_network_->findFlatNet(drvr_pin);
+  if (net == nullptr) {
+    return false;
+  }
+  odb::dbNet* net_db = db_network_->staToDb(net);
+  if (resizer_->dontTouch(net) || net_db->isConnectedByAbutment()
+      || !resizer_->isPlacedNet(net_db)
+      || sta_->isClock(drvr_pin, sta_->cmdMode())
+      || sta_->isConstant(drvr_pin, sta_->cmdMode())
+      || db_network_->isSpecial(net)) {
+    return false;
+  }
+  if (!estimate_parasitics_->hasValidWireParasitic(drvr_pin, net)) {
+    return true;
+  }
+
+  float fanout = 0.0f;
+  float max_fanout = 0.0f;
+  float fanout_slack = 0.0f;
+  resizer_->checkFanout(
+      drvr_pin, sta_->cmdMode(), max_, fanout, max_fanout, fanout_slack);
+  if (max_fanout > 0.0f && fanout_slack < 0.0f) {
+    return true;
+  }
+
+  sta::Slew slew1;
+  float max_slew1 = 0.0f;
+  float slew_slack1 = 0.0f;
+  const sta::Scene* corner1 = nullptr;
+  checkSlew(drvr_pin, slew1, max_slew1, slew_slack1, corner1);
+  if (slew_slack1 < 0.0f) {
+    return true;
+  }
+
+  if (!resizer_->isTristateDriver(drvr_pin)) {
+    resizer_->checkLoadSlews(
+        drvr_pin, slew_margin_, slew1, max_slew1, slew_slack1, corner1);
+    if (slew_slack1 < 0.0f || !ctx.can_parallel_cap) {
+      return true;
+    }
+    float cap1 = 0.0f;
+    float max_cap1 = 0.0f;
+    const sta::Scene* cap_corner = nullptr;
+    if (!checkCapacitanceReadOnly(
+            drvr_pin, arc_delay_calc, cap1, max_cap1, cap_corner)
+        || (max_cap1 > 0.0f && max_cap1 < ctx.min_cap_load)) {
+      return true;
+    }
+    if (max_cap1 > 0.0f && cap_corner != nullptr
+        && cap1 > max_cap1 * (1.0 - cap_margin_ / 100.0)) {
+      return true;
+    }
+    if (ctx.max_length > 0
+        && netExceedsMaxWireLength(drvr_pin, net, ctx.max_length)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool RepairDesign::checkCapacitanceReadOnly(const sta::Pin* drvr_pin,
                                             sta::ArcDelayCalc* arc_delay_calc,
                                             float& cap,
@@ -1668,8 +1753,6 @@ void RepairDesign::repairNet(sta::Net* net,
     }
 
     if (check_cap && !resizer_->isTristateDriver(drvr_pin)) {
-      // Check that the max cap limit specified is within the bounds of reason.
-      pre_checks_->checkCapLimit(drvr_pin);
       if (needRepairCap(drvr_pin, cap_violations, max_cap, corner)) {
         repair_cap = true;
       }
@@ -1714,6 +1797,8 @@ bool RepairDesign::needRepairCap(const sta::Pin* drvr_pin,
   const sta::RiseFall* tr1;
   sta_->checkCapacitance(
       drvr_pin, sta_->scenes(), max_, cap1, max_cap1, cap_slack1, tr1, corner1);
+  // Check that the max cap limit specified is within the bounds of reason.
+  pre_checks_->checkCapLimit(drvr_pin, max_cap1);
   if (max_cap1 > 0.0 && corner1) {
     max_cap1 *= (1.0 - cap_margin_ / 100.0);
 
@@ -1744,7 +1829,7 @@ void RepairDesign::checkSlew(const sta::Pin* drvr_pin,
                              sta::Slew& slew,
                              float& limit,
                              float& slack,
-                             const sta::Scene*& corner)
+                             const sta::Scene*& corner) const
 {
   slack = sta::INF;
   limit = sta::INF;
