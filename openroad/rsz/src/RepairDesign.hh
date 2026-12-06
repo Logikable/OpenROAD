@@ -15,6 +15,7 @@
 #include "est/EstimateParasitics.h"
 #include "odb/geom.h"
 #include "rsz/Resizer.hh"
+#include "sta/ArcDelayCalc.hh"
 #include "sta/Delay.hh"
 #include "sta/Graph.hh"
 #include "sta/GraphClass.hh"
@@ -139,6 +140,14 @@ class RepairDesign : sta::dbStaState
       const sta::Vertex* drvr,
       bool resized,
       std::unordered_set<const sta::Vertex*>& dirty_drvrs) const;
+  // Thread-safe read-only equivalent of sta_->checkCapacitance(drvr_pin, ...,
+  // max_) using a worker-private ArcDelayCalc. Returns false if checking
+  // requires mutating shared parasitics or multi-driver state.
+  bool checkCapacitanceReadOnly(const sta::Pin* drvr_pin,
+                                sta::ArcDelayCalc* arc_delay_calc,
+                                float& cap,
+                                float& max_cap,
+                                const sta::Scene*& corner) const;
   // Returns true iff makeBufferedNetSteiner(drvr_pin)->maxLoadWireLength()
   // exceeds max_length, without allocating BufferedNet nodes.
   bool netExceedsMaxWireLength(const sta::Pin* drvr_pin,

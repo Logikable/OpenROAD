@@ -30,6 +30,7 @@
 #include "policy/SetupLegacyPolicy.hh"
 #include "rsz/PlacementDensityGrid.hh"
 #include "rsz/Resizer.hh"
+#include "sta/ArcDelayCalc.hh"
 #include "sta/Clock.hh"
 #include "sta/Delay.hh"
 #include "sta/Fuzzy.hh"
@@ -2305,6 +2306,7 @@ TEST_F(TestResizer, RepairDesignRecomputesCoDriverOnMultiOutputResize)
 class TestRepairDesign : public RepairDesign
 {
  public:
+  using RepairDesign::checkCapacitanceReadOnly;
   using RepairDesign::init;
   using RepairDesign::netExceedsMaxWireLength;
   using RepairDesign::RepairDesign;
@@ -2348,6 +2350,52 @@ TEST_F(TestResizer, NetExceedsMaxWireLengthMatchesSteinerBounds)
   const sta::Net* sn3 = db_network_->dbToSta(n3);
   EXPECT_FALSE(rd.netExceedsMaxWireLength(p2, sn3, 100000));
   EXPECT_TRUE(rd.netExceedsMaxWireLength(p2, sn3, 80000));
+}
+
+TEST_F(TestResizer, CheckCapacitanceReadOnlyMatchesStaCheckCapacitance)
+{
+  readDefForTiming("remove_buffers3.def");
+  resizer_.initBlock();
+  ep_.setHWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+  ep_.setVWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+  ep_.estimateParasitics(est::ParasiticsSrc::kPlacement);
+  sta_->updateTiming(true);
+  sta_->checkCapacitancesPreamble(sta_->scenes());
+  TestRepairDesign rd(&resizer_);
+  rd.init();
+  std::unique_ptr<sta::ArcDelayCalc> calc(sta_->arcDelayCalc()->copy());
+  int checked = 0;
+  for (odb::dbInst* inst : block_->getInsts()) {
+    for (odb::dbITerm* it : inst->getITerms()) {
+      if (it->getIoType() != odb::dbIoType::OUTPUT || !it->getNet()) {
+        continue;
+      }
+      const sta::Pin* pin = db_network_->dbToSta(it);
+      float ro_cap = 0.0f;
+      float ro_max = 0.0f;
+      const sta::Scene* ro_scene = nullptr;
+      ASSERT_TRUE(rd.checkCapacitanceReadOnly(
+          pin, calc.get(), ro_cap, ro_max, ro_scene));
+      float cap = 0.0f;
+      float max_cap = 0.0f;
+      float slack = 0.0f;
+      const sta::RiseFall* rf = nullptr;
+      const sta::Scene* scene = nullptr;
+      sta_->checkCapacitance(pin,
+                             sta_->scenes(),
+                             sta::MinMax::max(),
+                             cap,
+                             max_cap,
+                             slack,
+                             rf,
+                             scene);
+      EXPECT_FLOAT_EQ(ro_cap, cap);
+      EXPECT_FLOAT_EQ(ro_max, max_cap);
+      EXPECT_EQ(ro_scene, scene);
+      ++checked;
+    }
+  }
+  EXPECT_GT(checked, 0);
 }
 
 }  // namespace rsz

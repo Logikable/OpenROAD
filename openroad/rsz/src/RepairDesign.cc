@@ -30,6 +30,7 @@
 #include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "rsz/Resizer.hh"
+#include "sta/ArcDelayCalc.hh"
 #include "sta/ClkNetwork.hh"
 #include "sta/Clock.hh"
 #include "sta/ContainerHelpers.hh"
@@ -38,17 +39,20 @@
 #include "sta/Graph.hh"
 #include "sta/GraphClass.hh"
 #include "sta/GraphDelayCalc.hh"
+#include "sta/InputDrive.hh"
 #include "sta/Liberty.hh"
 #include "sta/LibertyClass.hh"
 #include "sta/MinMax.hh"
 #include "sta/Mode.hh"
 #include "sta/Network.hh"
 #include "sta/NetworkClass.hh"
+#include "sta/Parasitics.hh"
 #include "sta/Path.hh"
 #include "sta/PortDirection.hh"
 #include "sta/RiseFallValues.hh"
 #include "sta/Scene.hh"
 #include "sta/Sdc.hh"
+#include "sta/SdcClass.hh"
 #include "sta/Search.hh"
 #include "sta/SearchPred.hh"
 #include "sta/StringUtil.hh"
@@ -1250,6 +1254,68 @@ void RepairDesign::markRepairDirtyDrivers(
 
 namespace {
 
+void findSceneCapLimit(const sta::Network* network,
+                       const sta::Pin* pin,
+                       const sta::Scene* scene,
+                       const sta::MinMax* min_max,
+                       float& limit,
+                       bool& exists)
+{
+  const sta::Sdc* sdc = scene->sdc();
+  limit = min_max->initValue();
+  exists = false;
+  auto update_limit = [&](const float cand, const bool cand_exists) {
+    if (cand_exists && (!exists || min_max->compare(limit, cand))) {
+      limit = cand;
+      exists = true;
+    }
+  };
+
+  sta::Cell* top_cell = network->cell(network->topInstance());
+  sdc->capacitanceLimit(top_cell, min_max, limit, exists);
+
+  float limit1 = 0.0f;
+  bool exists1 = false;
+  if (network->isTopLevelPort(pin)) {
+    sta::Port* port = network->port(pin);
+    sdc->capacitanceLimit(port, min_max, limit1, exists1);
+    update_limit(limit1, exists1);
+    if (const sta::InputDrive* drive = sdc->findInputDrive(port)) {
+      for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+        const sta::LibertyCell* cell = nullptr;
+        const sta::LibertyPort* from_port = nullptr;
+        const sta::DriveCellSlews* from_slews = nullptr;
+        const sta::LibertyPort* to_port = nullptr;
+        drive->driveCell(rf, min_max, cell, from_port, from_slews, to_port);
+        if (to_port != nullptr) {
+          const sta::LibertyPort* scene_port
+              = to_port->scenePort(scene, min_max);
+          scene_port->capacitanceLimit(min_max, limit1, exists1);
+          if (!exists1 && scene_port->direction()->isAnyOutput()
+              && min_max == sta::MinMax::max()) {
+            scene_port->libertyLibrary()->defaultMaxCapacitance(limit1,
+                                                                exists1);
+          }
+          update_limit(limit1, exists1);
+        }
+      }
+    }
+    return;
+  }
+
+  sta::Cell* cell = network->cell(network->instance(pin));
+  sdc->capacitanceLimit(cell, min_max, limit1, exists1);
+  update_limit(limit1, exists1);
+  if (sta::LibertyPort* port = network->libertyPort(pin)) {
+    sta::LibertyPort* scene_port = port->scenePort(scene, min_max);
+    scene_port->capacitanceLimit(min_max, limit1, exists1);
+    if (!exists1 && port->direction()->isAnyOutput()) {
+      scene_port->libertyLibrary()->defaultMaxCapacitance(limit1, exists1);
+    }
+    update_limit(limit1, exists1);
+  }
+}
+
 std::optional<int> steinerSubtreeMaxLoadLength(
     const est::SteinerTree* tree,
     const est::SteinerPt from,
@@ -1291,6 +1357,79 @@ std::optional<int> steinerSubtreeMaxLoadLength(
 }
 
 }  // namespace
+
+bool RepairDesign::checkCapacitanceReadOnly(const sta::Pin* drvr_pin,
+                                            sta::ArcDelayCalc* arc_delay_calc,
+                                            float& cap,
+                                            float& max_cap,
+                                            const sta::Scene*& corner) const
+{
+  cap = 0.0f;
+  max_cap = max_->initValue();
+  corner = nullptr;
+
+  int drvr_count = 0;
+  std::unique_ptr<sta::PinConnectedPinIterator> drvr_iter(
+      network_->connectedPinIterator(drvr_pin));
+  while (drvr_iter->hasNext()) {
+    if (network_->isDriver(drvr_iter->next()) && ++drvr_count > 1) {
+      return false;
+    }
+  }
+
+  float min_slack = sta::MinMax::min()->initValue();
+  for (const sta::Scene* scene : sta_->scenes()) {
+    const sta::Mode* mode = scene->mode();
+    const sta::Sdc* sdc = mode->sdc();
+    if (!network_->isDriver(drvr_pin) || sta_->isConstant(drvr_pin, mode)
+        || sdc->isDisabledConstraint(drvr_pin)
+        || mode->clkNetwork()->isIdealClock(drvr_pin)) {
+      continue;
+    }
+
+    float limit = 0.0f;
+    bool limit_exists = false;
+    findSceneCapLimit(network_, drvr_pin, scene, max_, limit, limit_exists);
+    if (!limit_exists) {
+      continue;
+    }
+
+    sta::Parasitics* parasitics = scene->parasitics(max_);
+    if (parasitics != nullptr && !network_->direction(drvr_pin)->isInternal()) {
+      for (const sta::RiseFall* rf : sta::RiseFall::range()) {
+        if (parasitics->findPiElmore(drvr_pin, rf, max_) == nullptr
+            && parasitics->findParasiticNetwork(drvr_pin) != nullptr) {
+          return false;
+        }
+      }
+    }
+
+    float load_cap = max_->initValue();
+    for (const sta::RiseFall* drvr_rf : sta::RiseFall::range()) {
+      float rf_cap = 0.0f;
+      const sta::Parasitic* parasitic = nullptr;
+      graph_delay_calc_->parasiticLoad(drvr_pin,
+                                       drvr_rf,
+                                       scene,
+                                       max_,
+                                       nullptr,
+                                       arc_delay_calc,
+                                       rf_cap,
+                                       parasitic);
+      load_cap = max_->minMax(rf_cap, load_cap);
+    }
+    arc_delay_calc->finishDrvrPin();
+
+    const float slack = limit - load_cap;
+    if (corner == nullptr || sta::fuzzyLess(slack, min_slack)) {
+      cap = load_cap;
+      max_cap = limit;
+      min_slack = slack;
+      corner = scene;
+    }
+  }
+  return true;
+}
 
 bool RepairDesign::netExceedsMaxWireLength(const sta::Pin* drvr_pin,
                                            const sta::Net* net,
