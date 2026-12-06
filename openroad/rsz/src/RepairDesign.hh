@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +31,10 @@
 
 namespace est {
 class EstimateParasitics;
+}
+
+namespace utl {
+class ThreadPool;
 }
 
 namespace rsz {
@@ -152,6 +157,16 @@ class RepairDesign : sta::dbStaState
   };
   // Flush lazy STA caches so parallel level screening executes read-only.
   void prepareStaForParallelScreen(const sta::Pin* sample_pin) const;
+  // Screen drivers in [level_begin, level_end) across workers and mark
+  // needs_serial[offset] = 1 for any driver that must run serially.
+  void screenLevelDrivers(
+      const sta::VertexSeq& driver_vertices,
+      int level_begin,
+      int level_end,
+      const ParallelScreenContext& ctx,
+      utl::ThreadPool* pool,
+      const std::vector<std::unique_ptr<sta::ArcDelayCalc>>& worker_calcs,
+      std::vector<uint8_t>& needs_serial) const;
   // Read-only screening predicate: returns false iff drvr is provably clean.
   bool driverNeedsSerialRepair(sta::Vertex* drvr,
                                const ParallelScreenContext& ctx,

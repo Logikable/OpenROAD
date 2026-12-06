@@ -4,6 +4,7 @@
 #include "RepairDesign.hh"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -63,6 +65,7 @@
 #include "sta/Units.hh"
 #include "stt/SteinerTreeBuilder.h"
 #include "utl/Logger.h"
+#include "utl/ThreadPool.h"
 #include "utl/mem_stats.h"
 #include "utl/scope.h"
 
@@ -459,7 +462,73 @@ void RepairDesign::repairDesign(
     }
     pre_fwd_slews = {};
     pre_slew_idx = {};
+
+    constexpr int kMinParallelLevelDrivers = 64;
+    const est::ParasiticsSrc psrc = estimate_parasitics_->getParasiticsSrc();
+    const bool can_par_wire = max_length <= 0
+                              || psrc == est::ParasiticsSrc::kPlacement
+                              || psrc == est::ParasiticsSrc::kNone;
+    const int num_threads
+        = track_dirty_delays && can_par_wire && sta_->threadCount() > 1
+                  && !logger_->debugCheck(RSZ, "repair_net", 1)
+                  && !logger_->debugCheck(RSZ, "make_buffered_net", 1)
+                  && !logger_->debugCheck(utl::EST, "steiner", 1)
+              ? sta_->threadCount()
+              : 1;
+    std::unique_ptr<utl::ThreadPool> pool;
+    std::vector<std::unique_ptr<sta::ArcDelayCalc>> worker_calcs;
+    ParallelScreenContext screen_ctx{
+        .max_length = max_length,
+        .min_cap_load = 0.0f,
+        .can_parallel_cap = false,
+        .dirty_drvrs = &dirty_drvrs,
+        .drvr_with_load_slew_viol = &drvr_with_load_slew_viol,
+    };
+    if (num_threads > 1) {
+      pool
+          = std::make_unique<utl::ThreadPool>(static_cast<size_t>(num_threads));
+      worker_calcs.reserve(static_cast<size_t>(num_threads));
+      for (int t = 0; t < num_threads; ++t) {
+        worker_calcs.emplace_back(arc_delay_calc_->copy());
+      }
+      if (max_length > 0) {
+        estimate_parasitics_->prepareSteinerForThreads();
+      }
+      screen_ctx.min_cap_load = pre_checks_->minCapLoad();
+      screen_ctx.can_parallel_cap = true;
+      for (const sta::Scene* scene : sta_->scenes()) {
+        if (scene->sdc()->wireload(max_) != nullptr) {
+          screen_ctx.can_parallel_cap = false;
+          break;
+        }
+      }
+    }
+
+    std::vector<uint8_t> needs_serial;
+    int level_begin = static_cast<int>(driver_vertices.size());
+    bool level_screened = false;
     for (int i = driver_vertices.size() - 1; i >= 0; i--) {
+      if (i < level_begin) {
+        const int level_end = i + 1;
+        const sta::Level level = driver_vertices[i]->level();
+        level_begin = i;
+        while (level_begin > 0
+               && driver_vertices[level_begin - 1]->level() == level) {
+          --level_begin;
+        }
+        level_screened
+            = pool != nullptr
+              && (level_end - level_begin) >= kMinParallelLevelDrivers;
+        if (level_screened) {
+          screenLevelDrivers(driver_vertices,
+                             level_begin,
+                             level_end,
+                             screen_ctx,
+                             pool.get(),
+                             worker_calcs,
+                             needs_serial);
+        }
+      }
       print_iteration++;
       if (verbose || (print_iteration == 1)) {
         printProgress(print_iteration,
@@ -470,6 +539,10 @@ void RepairDesign::repairDesign(
       }
       sta::Vertex* drvr = driver_vertices[i];
       const bool drvr_dirty = track_dirty_delays && dirty_drvrs.erase(drvr) > 0;
+      if (level_screened && !needs_serial[static_cast<size_t>(i - level_begin)]
+          && !drvr_dirty) {
+        continue;
+      }
       const int prev_resizes = resize_count_;
       const int prev_repairs = repaired_net_count;
       bool parasitics_updated = false;
@@ -1368,6 +1441,44 @@ void RepairDesign::prepareStaForParallelScreen(const sta::Pin* sample_pin) const
     sta_->ensureClkNetwork(mode);
     (void) sta_->isConstant(sample_pin, mode);
   }
+}
+
+void RepairDesign::screenLevelDrivers(
+    const sta::VertexSeq& driver_vertices,
+    const int level_begin,
+    const int level_end,
+    const ParallelScreenContext& ctx,
+    utl::ThreadPool* pool,
+    const std::vector<std::unique_ptr<sta::ArcDelayCalc>>& worker_calcs,
+    std::vector<uint8_t>& needs_serial) const
+{
+  constexpr int kChunk = 32;
+  const int level_count = level_end - level_begin;
+  prepareStaForParallelScreen(driver_vertices[level_begin]->pin());
+
+  needs_serial.assign(static_cast<size_t>(level_count), 0);
+  const int num_slots = std::min(static_cast<int>(worker_calcs.size()),
+                                 (level_count + kChunk - 1) / kChunk);
+  std::vector<int> slots(static_cast<size_t>(num_slots));
+  std::iota(slots.begin(), slots.end(), 0);
+  std::atomic<int> next_offset{0};
+  pool->parallelFor(slots, [&](const int slot) {
+    sta::ArcDelayCalc* calc = worker_calcs[static_cast<size_t>(slot)].get();
+    while (true) {
+      const int begin
+          = next_offset.fetch_add(kChunk, std::memory_order_relaxed);
+      if (begin >= level_count) {
+        break;
+      }
+      const int end = std::min(begin + kChunk, level_count);
+      for (int off = begin; off < end; ++off) {
+        if (driverNeedsSerialRepair(
+                driver_vertices[level_begin + off], ctx, calc)) {
+          needs_serial[static_cast<size_t>(off)] = 1;
+        }
+      }
+    }
+  });
 }
 
 bool RepairDesign::driverNeedsSerialRepair(

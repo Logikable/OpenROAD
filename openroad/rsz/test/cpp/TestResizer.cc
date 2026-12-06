@@ -2440,4 +2440,63 @@ TEST_F(TestResizer, DriverNeedsSerialRepairDetectsDirtyAndCleanDrivers)
   EXPECT_TRUE(rd.driverNeedsSerialRepair(sample, ctx, calc.get()));
 }
 
+TEST(TestResizerParallel, ParallelScreeningMatchesSerialAndDynamicThreads)
+{
+  struct Runner : public TestResizer
+  {
+    void TestBody() override {}
+    odb::dbNet* mk(const std::string& s, odb::dbMaster* m, int x, odb::dbNet* a)
+    {
+      odb::dbNet* z = odb::dbNet::create(block_, s.c_str());
+      odb::dbInst* i = odb::dbInst::create(block_, m, s.c_str());
+      i->setLocation(x, 0);
+      i->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+      i->findITerm("A")->connect(a);
+      i->findITerm("Z")->connect(z);
+      return z;
+    }
+    std::map<std::string, std::string> run(int t1, int t2)
+    {
+      odb::dbTech* tech = db_->getTech();
+      block_ = odb::dbBlock::create(odb::dbChip::create(db_.get(), tech), "t");
+      block_->setDefUnits(tech->getLefUnits());
+      odb::dbMaster* b1 = db_->findMaster("BUF_X1");
+      odb::dbMaster* b4 = db_->findMaster("BUF_X4");
+      odb::dbNet* in = odb::dbNet::create(block_, "in");
+      odb::dbBTerm::create(in, "in")->setIoType(odb::dbIoType::INPUT);
+      for (int i = 0; i < 80; ++i) {
+        const std::string t = std::to_string(i);
+        odb::dbNet* n1 = mk("b0_" + t, b1, 1000, in);
+        odb::dbNet* n2 = mk("b1_" + t, b1, 10000, n1);
+        odb::dbNet* out = mk("b2_" + t, b1, 20000, n2);
+        for (int k = 0; i % 8 == 0 && k < 6; ++k) {
+          mk("l" + t + "_" + std::to_string(k), b4, 220000, out);
+        }
+      }
+      sta_->postReadDb(db_.get());
+      sta_->postReadDef(block_);
+      makeClock("vclk", nullptr);
+      setInputDelay("in", "vclk", 0.0f);
+      resizer_.initBlock();
+      sta_->setThreadCount(1);
+      ep_.setHWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+      ep_.setVWireSignalRC(nullptr, sta_->cmdScene(), 5.0e6, 1.6e-10);
+      ep_.estimateParasitics(est::ParasiticsSrc::kPlacement);
+      sta_->updateTiming(true);
+      for (int t : {t1, t2}) {
+        sta_->setThreadCount(t);
+        resizer_.repairDesign(60.0e-6, 0.0, 0.0, false, false, false, false);
+      }
+      std::map<std::string, std::string> sig;
+      for (odb::dbInst* inst : block_->getInsts()) {
+        sig[inst->getName()] = inst->getMaster()->getName();
+      }
+      return sig;
+    }
+  };
+  const auto s1 = Runner().run(1, 1);
+  EXPECT_GT(s1.size(), 300U);
+  EXPECT_EQ(s1, Runner().run(4, 2));
+}
+
 }  // namespace rsz
