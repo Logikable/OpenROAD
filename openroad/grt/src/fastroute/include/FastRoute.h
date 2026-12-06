@@ -29,6 +29,7 @@
 #include "odb/PtrSetMap.h"
 #include "odb/geom.h"
 #include "stt/SteinerTreeBuilder.h"
+#include "utl/ThreadPool.h"
 
 namespace utl {
 class Logger;
@@ -1201,6 +1202,8 @@ class FastRouteCore
   // Maze 3D scratch buffers (bundled so worker-local instances can be created
   // for parallel 3D maze routing).
   Maze3DScratch maze_3d_scratch_;
+  std::unique_ptr<utl::ThreadPool> maze_3d_pool_;
+  int maze_3d_pool_threads_ = 0;
   double snapshot_batch_sync_time_ = 0.0;
   double snapshot_batch_route_time_ = 0.0;
   double snapshot_batch_apply_time_ = 0.0;

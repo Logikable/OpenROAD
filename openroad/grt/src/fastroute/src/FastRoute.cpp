@@ -145,6 +145,8 @@ FastRouteCore::~FastRouteCore()
 
 void FastRouteCore::clear()
 {
+  maze_3d_pool_.reset();
+  maze_3d_pool_threads_ = 0;
   clearNets();
 
   num_adjust_ = 0;
