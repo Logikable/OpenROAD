@@ -860,6 +860,27 @@ size_t EstimateParasitics::pendingNetCount() const
   return count;
 }
 
+void EstimateParasitics::prepareSteinerForThreads()
+{
+  stt_builder_->prepareForThreads();
+}
+
+bool EstimateParasitics::hasValidWireParasitic(const sta::Pin* drvr_pin,
+                                               const sta::Net* net) const
+{
+  if (observer_estimated_nets_.contains(net)) {
+    return false;
+  }
+  if (sta_->scenes().empty()) {
+    return true;
+  }
+  const Scene* corner = sta_->scenes().front();
+  const Parasitics* parasitics = corner->parasitics(max_);
+  return !parasitics_invalid_.contains(net) && parasitics != nullptr
+         && parasitics->findPiElmore(drvr_pin, sta::RiseFall::rise(), max_)
+                != nullptr;
+}
+
 bool EstimateParasitics::ensureWireParasitic(const sta::Pin* drvr_pin)
 {
   const sta::Net* net = db_network_->dbToSta(db_network_->flatNet(drvr_pin));

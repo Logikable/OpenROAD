@@ -774,4 +774,26 @@ TEST_F(TestEstimateParasitics, DriverOnlyNetSerialMatchesParallelPrima)
   ep_.setIncrementalParasiticsEnabled(false);
 }
 
+TEST_F(TestEstimateParasitics, HasValidWireParasiticAndPrepareSteinerForThreads)
+{
+  readVerilogAndSetup("TestEstimateParasitics.v");
+  placeDesign();
+  sta::Net* net = flatNet(findTopPin("q0"));
+  ASSERT_NE(net, nullptr);
+  const sta::Pin* drvr = *db_network_->drivers(net)->begin();
+  EXPECT_FALSE(ep_.hasValidWireParasitic(drvr, net));
+  ep_.prepareSteinerForThreads();
+  sta::Scene* scene = sta_->scenes().front();
+  ep_.setHWireSignalRC(nullptr, scene, 1.0e3, 1.0e-10);
+  ep_.setVWireSignalRC(nullptr, scene, 2.0e3, 1.5e-10);
+  ep_.estimateParasitics(ParasiticsSrc::kPlacement);
+  ep_.setIncrementalParasiticsEnabled(true);
+  EXPECT_TRUE(ep_.hasValidWireParasitic(drvr, net));
+  ep_.parasiticsInvalid(net);
+  EXPECT_FALSE(ep_.hasValidWireParasitic(drvr, net));
+  EXPECT_TRUE(ep_.ensureWireParasitic(drvr, net));
+  EXPECT_TRUE(ep_.hasValidWireParasitic(drvr, net));
+  ep_.setIncrementalParasiticsEnabled(false);
+}
+
 }  // namespace est
