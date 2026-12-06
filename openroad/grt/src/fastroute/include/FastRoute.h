@@ -75,67 +75,81 @@ struct DebugSetting
   bool isOn() const { return renderer != nullptr; }
 };
 
-struct parent3D
+struct Maze3DNode
 {
-  int16_t layer;
-  int16_t x, y;  // grid coordinates are int16_t, as in TreeNode
+  int32_t d1 = 0;
+  int32_t heap_pos = -1;
+  int32_t path_len = 0;
+  uint16_t stamp = 0;
+  Direction dir = Direction::Origin;
+  uint8_t is_dest = 0;
 };
+static_assert(sizeof(Maze3DNode) == 16);
 
 class MinHeap3D
 {
  public:
-  void resize(size_t max_nodes)
-  {
-    entries_.reserve(max_nodes);
-    pos_.assign(max_nodes, -1);
-  }
+  void clear() { size_ = 0; }
 
-  // Ensures pos_ can index [0, max_nodes) without shrinking existing storage.
-  void ensureCapacity(size_t max_nodes)
-  {
-    if (pos_.size() < max_nodes) {
-      pos_.resize(max_nodes, -1);
-    }
-  }
+  bool empty() const { return size_ == 0; }
 
-  // Clears active heap entries; pos_ entries are left as-is because pos_[idx]
-  // is only valid for nodes currently in the heap.
-  void clear() { entries_.clear(); }
-
-  bool empty() const { return entries_.empty(); }
-
-  int topIdx() const { return entries_[0].idx; }
+  int topIdx() const { return entries_.data()[0].idx; }
 
   // Seeds share the global minimum distance (0) and are pushed before any
   // calls to insert(), preserving heap property without sifting.
-  void pushSeed(int idx)
+  void pushSeed(const int idx, Maze3DNode* const nodes)
   {
-    pos_[idx] = entries_.size();
-    entries_.push_back({0, idx});
+    const int i = size_++;
+    if (i >= static_cast<int>(entries_.size())) [[unlikely]] {
+      entries_.resize(static_cast<size_t>(i) * 2 + 16);
+    }
+    nodes[idx].heap_pos = i;
+    entries_.data()[i] = {0, idx};
   }
 
-  void insert(int idx, int dist)
+  void insert(const int idx, const int dist, Maze3DNode* const nodes)
   {
-    const int i = entries_.size();
-    entries_.push_back({dist, idx});
-    siftUp(i);
+    const int i = size_++;
+    if (i >= static_cast<int>(entries_.size())) [[unlikely]] {
+      entries_.resize(static_cast<size_t>(i) * 2 + 16);
+    }
+    entries_.data()[i] = {dist, idx};
+    siftUp(i, nodes);
   }
 
-  void decreaseKey(int idx, int dist)
+  void decreaseKey(const int idx, const int dist, Maze3DNode* const nodes)
   {
-    const int i = pos_[idx];
-    entries_[i].dist = dist;
-    siftUp(i);
+    const int i = nodes[idx].heap_pos;
+    entries_.data()[i].dist = dist;
+    siftUp(i, nodes);
   }
 
-  // Copies the last entry into root, sifts down over the full size (the
-  // trailing duplicate is ignored by strict '<' comparison), then drops the
-  // duplicate.
-  void removeMin()
+  void removeMin(Maze3DNode* const nodes)
   {
-    entries_[0] = entries_.back();
-    siftDown();
-    entries_.pop_back();
+    const int heap_size = --size_;
+    if (heap_size == 0) {
+      return;
+    }
+    Entry* const entries = entries_.data();
+    const Entry tmp = entries[heap_size];
+    int i = 0;
+    while (true) {
+      const int l = 2 * i + 1;
+      if (l >= heap_size) {
+        break;
+      }
+      const int smallest
+          = (l + 1 < heap_size && entries[l + 1].dist < entries[l].dist) ? l + 1
+                                                                         : l;
+      if (entries[smallest].dist >= tmp.dist) {
+        break;
+      }
+      entries[i] = entries[smallest];
+      nodes[entries[i].idx].heap_pos = i;
+      i = smallest;
+    }
+    entries[i] = tmp;
+    nodes[tmp.idx].heap_pos = i;
   }
 
  private:
@@ -145,60 +159,25 @@ class MinHeap3D
     int idx;
   };
 
-  static int parentIndex(int i) { return (i - 1) / 2; }
-  static int leftIndex(int i) { return 2 * i + 1; }
-  static int rightIndex(int i) { return 2 * i + 2; }
-
-  void siftUp(int i)
+  void siftUp(int i, Maze3DNode* const nodes)
   {
-    const Entry tmp = entries_[i];
-    while (i > 0 && entries_[parentIndex(i)].dist > tmp.dist) {
-      const int parent = parentIndex(i);
-      entries_[i] = entries_[parent];
-      pos_[entries_[i].idx] = i;
+    Entry* const entries = entries_.data();
+    const Entry tmp = entries[i];
+    while (i > 0) {
+      const int parent = (i - 1) >> 1;
+      if (entries[parent].dist <= tmp.dist) {
+        break;
+      }
+      entries[i] = entries[parent];
+      nodes[entries[i].idx].heap_pos = i;
       i = parent;
     }
-    entries_[i] = tmp;
-    pos_[tmp.idx] = i;
-  }
-
-  void siftDown()
-  {
-    bool stop = false;
-    const int heap_size = entries_.size();
-    int i = 0;
-
-    const Entry tmp = entries_[i];
-    do {
-      const int l = leftIndex(i);
-      const int r = rightIndex(i);
-
-      int smallest;
-      if (l < heap_size && entries_[l].dist < tmp.dist) {
-        smallest = l;
-        if (r < heap_size && entries_[r].dist < entries_[l].dist) {
-          smallest = r;
-        }
-      } else {
-        smallest = i;
-        if (r < heap_size && entries_[r].dist < tmp.dist) {
-          smallest = r;
-        }
-      }
-      if (smallest != i) {
-        entries_[i] = entries_[smallest];
-        pos_[entries_[i].idx] = i;
-        i = smallest;
-      } else {
-        entries_[i] = tmp;
-        pos_[tmp.idx] = i;
-        stop = true;
-      }
-    } while (!stop);
+    entries[i] = tmp;
+    nodes[tmp.idx].heap_pos = i;
   }
 
   std::vector<Entry> entries_;
-  std::vector<int> pos_;
+  int size_ = 0;
 };
 
 // Deferred 2D congestion-graph update (plus 3D layer/delta for rollback)
@@ -258,15 +237,11 @@ struct Maze3DScratch
   int region_width = 0;
   int region_area = 0;
   int num_layers = 0;
-  int big_int = 0;
-  std::vector<int> d1;
-  std::vector<int> path_len;
+  uint16_t cur_stamp = 0;
+  std::vector<Maze3DNode> nodes;
   std::vector<int> corr_edge;
   std::vector<int> dest_heap;
   std::vector<int> queue;
-  std::vector<Direction> directions;
-  std::vector<parent3D> pr;
-  std::vector<uint8_t> pop_heap2;
   std::vector<bool> visited;
   std::vector<float> wire_step_cost;
   std::unordered_map<uint32_t, int> coord_dedup_map;

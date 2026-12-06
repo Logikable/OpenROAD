@@ -52,7 +52,6 @@ class Maze3DTestPeer
     const Maze3DViaCosts via_costs = router.computeMaze3DViaCosts();
     Maze3DScratch scratch;
     scratch.num_layers = router.num_layers_;
-    scratch.big_int = router.BIG_INT;
     scratch.wire_step_cost.resize(router.num_layers_);
     std::vector<PendingGraphUpdate> updates;
     scratch.pending_updates = &updates;
@@ -168,10 +167,10 @@ class Maze3DTestPeer
   static SearchState getSearchState(const FastRouteCore& router)
   {
     const auto marked = [](bool value) { return value; };
+    const auto dest_marked
+        = [](const Maze3DNode& node) { return node.is_dest != 0; };
     return {router.maze_3d_scratch_.src_heap.empty(),
-            !std::any_of(router.maze_3d_scratch_.pop_heap2.begin(),
-                         router.maze_3d_scratch_.pop_heap2.end(),
-                         marked),
+            !std::ranges::any_of(router.maze_3d_scratch_.nodes, dest_marked),
             !std::any_of(
                 router.in_region_.data(),
                 router.in_region_.data() + router.in_region_.num_elements(),
