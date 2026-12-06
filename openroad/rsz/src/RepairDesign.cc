@@ -25,6 +25,7 @@
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
 #include "est/EstimateParasitics.h"
+#include "est/SteinerTree.h"
 #include "odb/db.h"
 #include "odb/dbTypes.h"
 #include "odb/geom.h"
@@ -56,6 +57,7 @@
 #include "sta/TimingRole.hh"
 #include "sta/Transition.hh"
 #include "sta/Units.hh"
+#include "stt/SteinerTreeBuilder.h"
 #include "utl/Logger.h"
 #include "utl/mem_stats.h"
 #include "utl/scope.h"
@@ -1244,6 +1246,107 @@ void RepairDesign::markRepairDirtyDrivers(
     }
   }
   add_net_drvrs(drvr_pin);
+}
+
+namespace {
+
+std::optional<int> steinerSubtreeMaxLoadLength(
+    const est::SteinerTree* tree,
+    const est::SteinerPt from,
+    const est::SteinerPt to,
+    const std::vector<std::vector<est::SteinerPt>>& adjacents,
+    std::unordered_set<odb::Point, est::PointHash, est::PointEqual>&
+        pins_visited,
+    const sta::Network* network)
+{
+  std::optional<int> max_len;
+  const sta::PinSeq* pins = tree->pins(to);
+  const odb::Point to_loc = tree->location(to);
+  if (pins != nullptr && !pins_visited.contains(to_loc)) {
+    pins_visited.insert(to_loc);
+    for (const sta::Pin* pin : *pins) {
+      if (network->isLoad(pin)) {
+        max_len = 0;
+        break;
+      }
+    }
+  }
+  for (const est::SteinerPt adj : adjacents[to]) {
+    if (adj != from) {
+      const std::optional<int> child_len = steinerSubtreeMaxLoadLength(
+          tree, to, adj, adjacents, pins_visited, network);
+      if (child_len.has_value()) {
+        max_len
+            = max_len.has_value() ? std::max(*max_len, *child_len) : *child_len;
+      }
+    }
+  }
+  if (max_len.has_value() && from != est::SteinerTree::kNullPt) {
+    const odb::Point from_loc = tree->location(from);
+    if (to_loc != from_loc) {
+      *max_len += odb::Point::manhattanDistance(from_loc, to_loc);
+    }
+  }
+  return max_len;
+}
+
+}  // namespace
+
+bool RepairDesign::netExceedsMaxWireLength(const sta::Pin* drvr_pin,
+                                           const sta::Net* net,
+                                           const int max_length) const
+{
+  const odb::Point drvr_loc = db_network_->location(drvr_pin);
+  int load_count = 0;
+  int pin_count = 0;
+  std::unique_ptr<sta::NetConnectedPinIterator> pin_iter(
+      network_->connectedPinIterator(net));
+  while (pin_iter->hasNext()) {
+    const sta::Pin* pin = pin_iter->next();
+    ++pin_count;
+    if (pin == drvr_pin) {
+      continue;
+    }
+    if (network_->isLoad(pin)) {
+      ++load_count;
+      const odb::Point loc = db_network_->location(pin);
+      if (odb::Point::manhattanDistance(drvr_loc, loc) > max_length) {
+        return true;
+      }
+    }
+  }
+  if (load_count == 0 || pin_count == 2) {
+    return false;
+  }
+
+  std::unique_ptr<est::SteinerTree> tree(
+      estimate_parasitics_->makeSteinerTree(drvr_pin));
+  if (tree == nullptr) {
+    return false;
+  }
+  const est::SteinerPt drvr_pt = tree->drvrPt();
+  if (drvr_pt == est::SteinerTree::kNullPt) {
+    return false;
+  }
+  const int branch_count = tree->branchCount();
+  std::vector<std::vector<est::SteinerPt>> adjacents(branch_count);
+  for (int i = 0; i < branch_count; ++i) {
+    const stt::Branch& branch_pt = tree->branch(i);
+    const est::SteinerPt j = branch_pt.n;
+    if (j != i) {
+      adjacents[i].push_back(j);
+      adjacents[j].push_back(i);
+    }
+  }
+  std::unordered_set<odb::Point, est::PointHash, est::PointEqual> pins_visited;
+  const std::optional<int> wire_length
+      = steinerSubtreeMaxLoadLength(tree.get(),
+                                    est::SteinerTree::kNullPt,
+                                    drvr_pt,
+                                    adjacents,
+                                    pins_visited,
+                                    network_);
+  return wire_length.has_value() && *wire_length > max_length;
 }
 
 void RepairDesign::repairNet(sta::Net* net,

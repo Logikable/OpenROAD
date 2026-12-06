@@ -139,6 +139,11 @@ class RepairDesign : sta::dbStaState
       const sta::Vertex* drvr,
       bool resized,
       std::unordered_set<const sta::Vertex*>& dirty_drvrs) const;
+  // Returns true iff makeBufferedNetSteiner(drvr_pin)->maxLoadWireLength()
+  // exceeds max_length, without allocating BufferedNet nodes.
+  bool netExceedsMaxWireLength(const sta::Pin* drvr_pin,
+                               const sta::Net* net,
+                               int max_length) const;
   bool needRepairCap(const sta::Pin* drvr_pin,
                      int& cap_violations,
                      float& max_cap,

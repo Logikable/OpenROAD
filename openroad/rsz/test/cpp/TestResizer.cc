@@ -13,6 +13,7 @@
 #include "MoveCommitter.hh"
 #include "OptimizerTypes.hh"
 #include "Rebuffer.hh"
+#include "RepairDesign.hh"
 #include "RepairSetupContext.hh"
 #include "RepairTargetCollector.hh"
 #include "est/EstimateParasitics.h"
@@ -2299,6 +2300,54 @@ TEST_F(TestResizer, RepairDesignRecomputesCoDriverOnMultiOutputResize)
   const float delay_fresh = sta::delayAsFloat(sta_->graph()->arcDelay(
       wire_edge, wire_edge->timingArcSet()->arcs()[0], ap));
   EXPECT_EQ(delay_after_rd, delay_fresh);
+}
+
+class TestRepairDesign : public RepairDesign
+{
+ public:
+  using RepairDesign::init;
+  using RepairDesign::netExceedsMaxWireLength;
+  using RepairDesign::RepairDesign;
+};
+
+TEST_F(TestResizer, NetExceedsMaxWireLengthMatchesSteinerBounds)
+{
+  odb::dbChip* chip = odb::dbChip::create(db_.get(), db_->getTech());
+  block_ = odb::dbBlock::create(chip, "top");
+  block_->setDefUnits(db_->getTech()->getLefUnits());
+  block_->setDieArea(odb::Rect(0, 0, 200000, 200000));
+  odb::dbMaster* buf_x1 = db_->findMaster("BUF_X1");
+  auto mk = [&](const char* nm, int x, int y, odb::dbNet* a, odb::dbNet* z) {
+    odb::dbInst* i = odb::dbInst::create(block_, buf_x1, nm);
+    i->setLocation(x, y);
+    i->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    i->findITerm("A")->connect(a);
+    i->findITerm("Z")->connect(z);
+    return i;
+  };
+  odb::dbNet* in = odb::dbNet::create(block_, "in");
+  odb::dbNet* n1 = odb::dbNet::create(block_, "n1");
+  odb::dbNet* n2 = odb::dbNet::create(block_, "n2");
+  odb::dbInst* d1 = mk("d1", 0, 0, in, n1);
+  mk("l1", 40000, 10000, n1, n2);
+  odb::dbNet* n3 = odb::dbNet::create(block_, "n3");
+  odb::dbInst* d2 = mk("d2", 0, 0, n2, n3);
+  mk("m0", 20000, 0, n3, odb::dbNet::create(block_, "o0"));
+  mk("m1", 20000, 30000, n3, odb::dbNet::create(block_, "o1"));
+  mk("m2", 60000, 30000, n3, odb::dbNet::create(block_, "o2"));
+  sta_->postReadDb(db_.get());
+  sta_->postReadDef(block_);
+  resizer_.initBlock();
+  TestRepairDesign rd(&resizer_);
+  rd.init();
+  const sta::Pin* p1 = db_network_->dbToSta(d1->findITerm("Z"));
+  const sta::Net* sn1 = db_network_->dbToSta(n1);
+  EXPECT_FALSE(rd.netExceedsMaxWireLength(p1, sn1, 60000));
+  EXPECT_TRUE(rd.netExceedsMaxWireLength(p1, sn1, 40000));
+  const sta::Pin* p2 = db_network_->dbToSta(d2->findITerm("Z"));
+  const sta::Net* sn3 = db_network_->dbToSta(n3);
+  EXPECT_FALSE(rd.netExceedsMaxWireLength(p2, sn3, 100000));
+  EXPECT_TRUE(rd.netExceedsMaxWireLength(p2, sn3, 80000));
 }
 
 }  // namespace rsz
