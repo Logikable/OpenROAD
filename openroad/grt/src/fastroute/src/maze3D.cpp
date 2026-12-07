@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -731,17 +732,16 @@ Maze3DNetEnvelope FastRouteCore::computeMaze3DNetEnvelope(
     envelope.active = false;
     return envelope;
   }
-  // Tight envelope: provably exact for 2-pin single-edge nets (max_expand+1),
-  // optimistic 1-step expand (expand+1) for multi-pin nets. Any multi-pin
-  // edge whose unclamped search box would exceed the envelope aborts before
-  // accessing outside it, triggering rollback and exact serial replay.
+  // Tight envelope: exact for 2-pin single-edge nets (max_expand),
+  // optimistic pad for multi-pin nets; escapes roll back to exact replay.
+  const bool two_pin_single_edge
+      = tree.num_terminals == 2 && tree.edges.size() == 1;
   const int64_t max_dim = std::max(x_grid_, y_grid_);
   const int pad = static_cast<int>(std::min<int64_t>(
       max_dim,
-      static_cast<int64_t>((tree.num_terminals == 2 && tree.edges.size() == 1)
-                               ? max_expand
-                               : expand)
-          + 1));
+      two_pin_single_edge
+          ? static_cast<int64_t>(max_expand)
+          : static_cast<int64_t>(std::min(expand, max_expand + 4)) + 1));
   envelope.x1 = std::max(0, min_x - pad);
   envelope.x2 = std::min(x_grid_ - 1, max_x + pad);
   envelope.y1 = std::max(0, min_y - pad);
@@ -872,7 +872,7 @@ std::vector<int> FastRouteCore::collectActiveMaze3DNets(const int end_ind) const
 
 namespace {
 
-constexpr int kMaze3DWindowSize = 8192;
+constexpr int kMaze3DWindowSize = 16384;
 constexpr int kInitialReadyReserve = 64;
 
 struct NetUpdateSpan
@@ -889,7 +889,7 @@ struct Maze3DSchedulerState
   int done_nets = 0;
   int waiters = 0;
   std::atomic<bool> escaped{false};
-  std::atomic<int> total_recovered{0};
+  std::atomic<int> first_escaped{std::numeric_limits<int>::max()};
 };
 
 void runMaze3DWorker(const int worker_id,
@@ -899,11 +899,12 @@ void runMaze3DWorker(const int worker_id,
                      Maze3DScratch& scratch,
                      std::vector<PendingGraphUpdate>& my_buf,
                      std::vector<NetUpdateSpan>& update_spans,
+                     std::vector<uint8_t>& net_completed,
+                     std::vector<uint8_t>& net_recovered,
                      const std::function<bool(int, Maze3DScratch&)>& route_net)
 {
   scratch.pending_updates = &my_buf;
   scratch.check_guard_env = true;
-  int local_recovered = 0;
   int done_idx = -1;
   std::vector<int> local_ready;
   local_ready.reserve(kInitialReadyReserve);
@@ -957,27 +958,31 @@ void runMaze3DWorker(const int worker_id,
     done_idx = next_idx;
     const int offset = static_cast<int>(my_buf.size());
     scratch.envelope_escaped = false;
-    if (route_net(done_idx, scratch)) {
-      local_recovered++;
-    }
-    if (scratch.envelope_escaped) {
-      sched.escaped.store(true, std::memory_order_release);
-      std::scoped_lock lock(sched.mutex);
-      sched.cv.notify_all();
-      break;
-    }
+    const bool recovered = route_net(done_idx, scratch);
     update_spans[done_idx] = NetUpdateSpan{
         .worker_id = worker_id,
         .offset = offset,
         .count = static_cast<int>(my_buf.size()) - offset,
     };
+    if (scratch.envelope_escaped) {
+      int prev = sched.first_escaped.load(std::memory_order_relaxed);
+      while (done_idx < prev
+             && !sched.first_escaped.compare_exchange_weak(
+                 prev, done_idx, std::memory_order_relaxed)) {
+      }
+      sched.escaped.store(true, std::memory_order_release);
+      std::scoped_lock lock(sched.mutex);
+      sched.cv.notify_all();
+      break;
+    }
+    if (recovered) {
+      net_recovered[done_idx] = 1;
+    }
+    net_completed[done_idx] = 1;
   }
   scratch.check_guard_env = false;
   scratch.envelope_escaped = false;
   scratch.pending_updates = nullptr;
-  if (local_recovered > 0) {
-    sched.total_recovered.fetch_add(local_recovered, std::memory_order_relaxed);
-  }
 }
 
 }  // namespace
@@ -1008,8 +1013,30 @@ int FastRouteCore::runMaze3DParallel(const std::vector<int>& active,
   int64_t sum_crit_path = 0;
   int max_level_width_overall = 0;
 
-  for (int w_start = 0; w_start < num_active; w_start += kMaze3DWindowSize) {
-    const int w_len = std::min(kMaze3DWindowSize, num_active - w_start);
+  int cur_window_limit = kMaze3DWindowSize;
+  bool force_serial_single = false;
+  for (int w_start = 0; w_start < num_active;) {
+    if (force_serial_single) {
+      force_serial_single = false;
+      scratches[0].check_guard_env = false;
+      scratches[0].pending_updates = nullptr;
+      bool recovered_edge = false;
+      mazeRouteNet3D(active[w_start],
+                     expand,
+                     ripupTHlb,
+                     ripupTHub,
+                     max_reroute_iter,
+                     via_costs,
+                     scratches[0],
+                     recovered_edge);
+      if (recovered_edge) {
+        total_recovered++;
+      }
+      w_start += 1;
+      cur_window_limit = kMaze3DWindowSize;
+      continue;
+    }
+    const int w_len = std::min(cur_window_limit, num_active - w_start);
     total_windows++;
     Maze3DDag dag
         = buildMaze3DDag(active, w_start, w_len, expand, ripupTHlb, ripupTHub);
@@ -1038,6 +1065,8 @@ int FastRouteCore::runMaze3DParallel(const std::vector<int>& active,
     std::vector<NetUpdateSpan> update_spans(w_len);
     std::vector<StTree> saved_trees(w_len);
     std::vector<uint8_t> net_started(w_len, 0);
+    std::vector<uint8_t> net_completed(w_len, 0);
+    std::vector<uint8_t> net_recovered(w_len, 0);
     Maze3DSchedulerState sched;
 
     auto route_net = [&](const int local_idx, Maze3DScratch& scratch) {
@@ -1074,6 +1103,8 @@ int FastRouteCore::runMaze3DParallel(const std::vector<int>& active,
                         scratches[t],
                         thread_pending[t],
                         update_spans,
+                        net_completed,
+                        net_recovered,
                         route_net);
       }));
     }
@@ -1084,90 +1115,118 @@ int FastRouteCore::runMaze3DParallel(const std::vector<int>& active,
                     scratches[workers - 1],
                     thread_pending[workers - 1],
                     update_spans,
+                    net_completed,
+                    net_recovered,
                     route_net);
     for (utl::ThreadPoolFuture<void>& future : futures) {
       future.get();
     }
 
+    auto commit_prefix = [&](const int count) {
+      if (count <= 0) {
+        return;
+      }
+      if (overflow_3d_valid_) {
+        for (int i = 0; i < count; i++) {
+          const NetUpdateSpan& span = update_spans[i];
+          const auto& buf = thread_pending[span.worker_id];
+          for (int k = 0; k < span.count; k++) {
+            const PendingGraphUpdate& update = buf[span.offset + k];
+            auto& edge = update.vertical
+                             ? v_edges_3D_[update.layer][update.y][update.x]
+                             : h_edges_3D_[update.layer][update.y][update.x];
+            edge.usage -= update.delta_3d;
+          }
+        }
+        for (int i = 0; i < count; i++) {
+          const NetUpdateSpan& span = update_spans[i];
+          const auto& buf = thread_pending[span.worker_id];
+          for (int k = 0; k < span.count; k++) {
+            const PendingGraphUpdate& update = buf[span.offset + k];
+            if (update.vertical) {
+              graph2d_.updateUsageV(
+                  update.x, update.y, update.net, update.delta);
+              updateEdge3DUsage(update.x,
+                                update.y,
+                                update.layer,
+                                EdgeDirection::Vertical,
+                                update.delta_3d);
+            } else {
+              graph2d_.updateUsageH(
+                  update.x, update.y, update.net, update.delta);
+              updateEdge3DUsage(update.x,
+                                update.y,
+                                update.layer,
+                                EdgeDirection::Horizontal,
+                                update.delta_3d);
+            }
+          }
+        }
+      } else {
+        for (int i = 0; i < count; i++) {
+          const NetUpdateSpan& span = update_spans[i];
+          const auto& buf = thread_pending[span.worker_id];
+          for (int k = 0; k < span.count; k++) {
+            const PendingGraphUpdate& update = buf[span.offset + k];
+            if (update.vertical) {
+              graph2d_.updateUsageV(
+                  update.x, update.y, update.net, update.delta);
+            } else {
+              graph2d_.updateUsageH(
+                  update.x, update.y, update.net, update.delta);
+            }
+            markCongestionTile(update.x, update.y);
+          }
+        }
+      }
+      for (int i = 0; i < count; i++) {
+        if (net_recovered[i] != 0) {
+          total_recovered++;
+        }
+      }
+    };
+
     if (sched.escaped.load(std::memory_order_relaxed)) {
       total_rollbacks++;
-      for (const auto& buf : thread_pending) {
-        rollbackMaze3DUpdates(buf);
+      const int esc = std::min(
+          w_len, sched.first_escaped.load(std::memory_order_relaxed));
+      int keep_prefix = 0;
+      while (keep_prefix < esc && net_completed[keep_prefix] != 0) {
+        keep_prefix++;
       }
-      for (int i = 0; i < w_len; i++) {
+      // Roll back only nets at or after keep_prefix; completed nets in
+      // [0, keep_prefix) observed exact serial state and stay committed.
+      for (int i = w_len - 1; i >= keep_prefix; i--) {
         if (net_started[i] != 0) {
+          const NetUpdateSpan& span = update_spans[i];
+          const auto& buf = thread_pending[span.worker_id];
+          for (int k = span.count - 1; k >= 0; k--) {
+            const PendingGraphUpdate& update = buf[span.offset + k];
+            auto& edge = update.vertical
+                             ? v_edges_3D_[update.layer][update.y][update.x]
+                             : h_edges_3D_[update.layer][update.y][update.x];
+            edge.usage -= update.delta_3d;
+          }
           sttrees_[active[w_start + i]] = std::move(saved_trees[i]);
         }
       }
-      scratches[0].check_guard_env = false;
-      scratches[0].pending_updates = nullptr;
-      for (int i = 0; i < w_len; i++) {
-        bool recovered_edge = false;
-        mazeRouteNet3D(active[w_start + i],
-                       expand,
-                       ripupTHlb,
-                       ripupTHub,
-                       max_reroute_iter,
-                       via_costs,
-                       scratches[0],
-                       recovered_edge);
-        if (recovered_edge) {
-          total_recovered++;
-        }
+      commit_prefix(keep_prefix);
+      w_start += keep_prefix;
+      if (keep_prefix < esc) {
+        cur_window_limit = esc - keep_prefix;
+      } else {
+        force_serial_single = true;
       }
       continue;
     }
 
-    if (overflow_3d_valid_) {
-      for (int i = 0; i < w_len; i++) {
-        const NetUpdateSpan& span = update_spans[i];
-        const auto& buf = thread_pending[span.worker_id];
-        for (int k = 0; k < span.count; k++) {
-          const PendingGraphUpdate& update = buf[span.offset + k];
-          auto& edge = update.vertical
-                           ? v_edges_3D_[update.layer][update.y][update.x]
-                           : h_edges_3D_[update.layer][update.y][update.x];
-          edge.usage -= update.delta_3d;
-        }
-      }
-      for (int i = 0; i < w_len; i++) {
-        const NetUpdateSpan& span = update_spans[i];
-        const auto& buf = thread_pending[span.worker_id];
-        for (int k = 0; k < span.count; k++) {
-          const PendingGraphUpdate& update = buf[span.offset + k];
-          if (update.vertical) {
-            graph2d_.updateUsageV(update.x, update.y, update.net, update.delta);
-            updateEdge3DUsage(update.x,
-                              update.y,
-                              update.layer,
-                              EdgeDirection::Vertical,
-                              update.delta_3d);
-          } else {
-            graph2d_.updateUsageH(update.x, update.y, update.net, update.delta);
-            updateEdge3DUsage(update.x,
-                              update.y,
-                              update.layer,
-                              EdgeDirection::Horizontal,
-                              update.delta_3d);
-          }
-        }
-      }
-    } else {
-      for (int i = 0; i < w_len; i++) {
-        const NetUpdateSpan& span = update_spans[i];
-        const auto& buf = thread_pending[span.worker_id];
-        for (int k = 0; k < span.count; k++) {
-          const PendingGraphUpdate& update = buf[span.offset + k];
-          if (update.vertical) {
-            graph2d_.updateUsageV(update.x, update.y, update.net, update.delta);
-          } else {
-            graph2d_.updateUsageH(update.x, update.y, update.net, update.delta);
-          }
-          markCongestionTile(update.x, update.y);
-        }
-      }
+    commit_prefix(w_len);
+    const bool was_prefix_before_escaper = cur_window_limit < kMaze3DWindowSize;
+    w_start += w_len;
+    cur_window_limit = kMaze3DWindowSize;
+    if (was_prefix_before_escaper) {
+      force_serial_single = true;
     }
-    total_recovered += sched.total_recovered.load(std::memory_order_relaxed);
   }
 
   if (logger_->debugCheck(GRT, "maze_3d_dag", 1)) {
