@@ -31,6 +31,16 @@ class Maze3DTestPeer
     router.via_cost_ = cost;
   }
 
+  static void set3DStep(FastRouteCore& router, bool value)
+  {
+    router.is_3d_step_ = value;
+  }
+
+  static NetRouteMap getRoutes(FastRouteCore& router)
+  {
+    return router.getRoutes();
+  }
+
   static void setTree(FastRouteCore& router, int net_id, StTree tree)
   {
     router.sttrees_[net_id] = std::move(tree);
@@ -594,6 +604,43 @@ TEST_F(Maze3DTest, PlanarRouteAddsCrossingViaOnce)
   const std::multiset<Via> expected{{150, 150, 1, 2}};
   EXPECT_EQ(getVias(route), expected);
   EXPECT_EQ(route.size(), 5);
+}
+
+TEST_F(Maze3DTest, ParallelRouteExtractionMatchesSingleThread)
+{
+  for (int i = 0; i < 300; ++i) {
+    const std::string name = "par_net_" + std::to_string(i);
+    if (i % 2 == 0) {
+      addTreeNet(name.c_str(),
+                 {{1, 0, 1}, {2, 1, 0}, {0, 1, 0}, {1, 2, 1}},
+                 {},
+                 {{0, 1, {{1, 0, 1}, {1, 1, 1}, {2, 1, 0}}},
+                  {2, 3, {{0, 1, 0}, {1, 1, 0}, {1, 2, 1}}}});
+    } else {
+      addTreeNet(name.c_str(),
+                 {{0, 1, 0}, {2, 1, 1}, {2, 1, 0}},
+                 {},
+                 {{0, 1, {{0, 1, 0}, {1, 1, 0}, {2, 1, 0}}},
+                  {1, 2, {{2, 1, 1}, {2, 1, 0}}}});
+    }
+  }
+  auto check = [&](auto fn) {
+    router_->setNumThreads(1);
+    const NetRouteMap r1 = fn();
+    router_->setNumThreads(8);
+    const NetRouteMap r8 = fn();
+    ASSERT_EQ(r1.size(), r8.size());
+    for (const auto& [net, segs] : r1) {
+      const auto it = r8.find(net);
+      ASSERT_NE(it, r8.end());
+      EXPECT_EQ(it->second, segs);
+    }
+  };
+  Maze3DTestPeer::set3DStep(*router_, false);
+  check([&] { return router_->getPlanarRoutes(); });
+  Maze3DTestPeer::set3DStep(*router_, true);
+  check([&] { return router_->getPlanarRoutes(); });
+  check([&] { return Maze3DTestPeer::getRoutes(*router_); });
 }
 
 TEST_F(Maze3DTest, IncrementalResistanceAwareSkipsOnlyUnconstrainedNonClockNets)

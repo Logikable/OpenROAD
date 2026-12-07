@@ -102,6 +102,7 @@ cc_library(
         "@boost.container_hash",
         "@boost.icl",
         "@boost.multi_array",
+        "@boost.unordered",
     ],
 )
 

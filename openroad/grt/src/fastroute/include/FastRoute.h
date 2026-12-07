@@ -202,6 +202,8 @@ struct CostParams
   }
 };
 
+struct RouteExtractScratch;
+
 class FastRouteCore
 {
  public:
@@ -469,11 +471,16 @@ class FastRouteCore
   friend class OverflowTestPeer;
   friend class ResistanceModeTestPeer;
 
-  void convertGridsToSegments(
-      const std::vector<GPoint3D>& grids,
-      int grid_count,
-      std::unordered_set<GSegment, GSegmentHash>& net_segs,
-      GRoute& route);
+  template <typename Fn>
+  NetRouteMap collectRoutes(Fn&& extract_net);
+  void convertGridsToSegments(const std::vector<GPoint3D>& grids,
+                              int grid_count,
+                              RouteExtractScratch& scratch,
+                              GRoute& route);
+  void getPlanarRouteById(int netID,
+                          GRoute& route,
+                          RouteExtractScratch& scratch);
+  void get3DRouteById(int netID, GRoute& route, RouteExtractScratch& scratch);
   // Usage odb should report for one GCell on layer index `k`.
   int gcellUsage(int k, int x, int y) const;
   void markCongestionTile(int x, int y);

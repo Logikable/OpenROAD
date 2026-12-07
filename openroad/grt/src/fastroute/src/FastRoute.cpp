@@ -11,16 +11,16 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
-#include <map>
 #include <memory>
 #include <string>
 #include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "AbstractFastRouteRenderer.h"
 #include "DataType.h"
+#include "boost/unordered/unordered_flat_map.hpp"
+#include "boost/unordered/unordered_flat_set.hpp"
 #include "grt/GRoute.h"
 #include "odb/db.h"
 #include "odb/geom.h"
@@ -33,53 +33,77 @@ namespace grt {
 using utl::DebugScopedTimer;
 using utl::GRT;
 
+struct RouteExtractScratch
+{
+  static constexpr size_t kMaxRetainedBuckets = 4096;
+  boost::unordered_flat_set<GSegment, GSegmentHash> net_segs;
+  boost::unordered_flat_map<uint64_t, int> point_pseudo_layer;
+  std::vector<GPoint3D> filled_grids;
+
+  void reset()
+  {
+    auto clear_tbl = [](auto& t) {
+      if (t.bucket_count() > kMaxRetainedBuckets) {
+        t = {};
+      } else if (!t.empty()) {
+        t.clear();
+      }
+    };
+    clear_tbl(net_segs);
+    clear_tbl(point_pseudo_layer);
+  }
+};
+
 namespace {
 
-// Append segment to route unless net_segs already has it. Vias match in
+// Append segment to route unless scratch already has it. Vias match in
 // either layer order. Wires already match in either direction, because the
 // GSegment constructor orders their x and y.
 void addSegment(const GSegment& segment,
-                std::unordered_set<GSegment, GSegmentHash>& net_segs,
+                RouteExtractScratch& scratch,
                 GRoute& route)
 {
   GSegment key = segment;
   if (key.isVia() && key.init_layer > key.final_layer) {
     std::swap(key.init_layer, key.final_layer);
   }
-  if (net_segs.insert(key).second) {
+  if (scratch.net_segs.insert(key).second) {
     route.push_back(segment);
   }
 }
 
 // Record `new_layer` as the latest pseudo-layer seen at (x, y). If a
 // previously recorded layer there differs by exactly one cut layer, emit a
-// bridging via segment (deduplicating against net_segs). Used by both
+// bridging via segment (deduplicating against scratch). Used by both
 // getPlanarRoute and get3DRoute to close implicit-via gaps at Steiner
 // branch points where two edges meet on different pseudo-layers. Wider
 // gaps are intentionally skipped: the intermediate via stack is already
 // in place from a previously processed edge, and a single multi-cut-layer
 // GSegment would be rejected downstream by the route writer.
-void recordLayerAndBridge(
-    int x,
-    int y,
-    int new_layer,
-    bool is_3d_route,
-    std::map<std::pair<int, int>, int>& point_pseudo_layer,
-    std::unordered_set<GSegment, GSegmentHash>& net_segs,
-    GRoute& route)
+void recordLayerAndBridge(int x,
+                          int y,
+                          int new_layer,
+                          bool is_3d_route,
+                          RouteExtractScratch& scratch,
+                          GRoute& route)
 {
-  const auto pt = std::make_pair(x, y);
-  auto it = point_pseudo_layer.find(pt);
-  if (it != point_pseudo_layer.end() && std::abs(it->second - new_layer) == 1) {
-    const int lo = std::min(it->second, new_layer);
-    const int hi = std::max(it->second, new_layer);
+  const uint64_t pt = (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32)
+                      | static_cast<uint32_t>(y);
+  auto [it, inserted] = scratch.point_pseudo_layer.try_emplace(pt, new_layer);
+  if (inserted) {
+    return;
+  }
+  const int prev_layer = it->second;
+  it->second = new_layer;
+  if (std::abs(prev_layer - new_layer) == 1) {
+    const int lo = std::min(prev_layer, new_layer);
+    const int hi = std::max(prev_layer, new_layer);
     GSegment bridge_via(x, y, lo + 1, x, y, hi + 1);
     if (is_3d_route) {
       bridge_via.setIs3DRoute(true);
     }
-    addSegment(bridge_via, net_segs, route);
+    addSegment(bridge_via, scratch, route);
   }
-  point_pseudo_layer[pt] = new_layer;
 }
 
 }  // namespace
@@ -1536,13 +1560,56 @@ void FastRouteCore::applySnapshotBatchRoute(const int net_id, StTree&& sttree)
   updatePlanarNetUsage(sttrees_[net_id], net, edge_cost);
 }
 
+template <typename Fn>
+NetRouteMap FastRouteCore::collectRoutes(Fn&& extract_net)
+{
+  const int n = static_cast<int>(net_ids_.size());
+  const int threads = std::max(1, num_threads_);
+  const int num_chunks = (threads > 1 && n >= 256) ? threads : 1;
+
+  // Keep per-net GRoute allocations on the calling thread to avoid cross-CPU
+  // allocator churn; workers append into one flat segment arena each.
+  struct ChunkBuf
+  {
+    GRoute segs;
+    std::vector<std::pair<int, size_t>> ranges;  // (net_idx, segs_end)
+  };
+  std::vector<ChunkBuf> chunks(num_chunks);
+#pragma omp parallel for num_threads(num_chunks) if (num_chunks > 1) \
+    schedule(static, 1)
+  for (int t = 0; t < num_chunks; ++t) {
+    RouteExtractScratch scratch;
+    scratch.net_segs.reserve(64);
+    auto& buf = chunks[t];
+    const int est_nets = (n + num_chunks - 1) / num_chunks;
+    buf.ranges.reserve(est_nets);
+    buf.segs.reserve(static_cast<size_t>(est_nets) * 8);
+    for (int i = t; i < n; i += num_chunks) {
+      extract_net(net_ids_[i], buf.segs, scratch);
+      buf.ranges.emplace_back(i, buf.segs.size());
+    }
+  }
+
+  NetRouteMap routes;
+  for (auto& buf : chunks) {
+    const GSegment* base = buf.segs.data();
+    size_t off = 0;
+    for (const auto& [net_idx, end] : buf.ranges) {
+      routes.emplace(nets_[net_ids_[net_idx]]->getDbNet(),
+                     GRoute(base + off, base + end));
+      off = end;
+    }
+    buf = {};
+  }
+  return routes;
+}
+
 NetRouteMap FastRouteCore::getRoutes()
 {
-  NetRouteMap routes;
-  for (const int& netID : net_ids_) {
-    odb::dbNet* db_net = nets_[netID]->getDbNet();
-    GRoute& route = routes[db_net];
-    std::unordered_set<GSegment, GSegmentHash> net_segs;
+  return collectRoutes([this](const int netID,
+                              GRoute& route,
+                              RouteExtractScratch& scratch) {
+    scratch.reset();
 
     const auto& treeedges = sttrees_[netID].edges;
     const int num_edges = sttrees_[netID].num_edges();
@@ -1561,7 +1628,7 @@ NetRouteMap FastRouteCore::getRoutes()
           addSegment(
               GSegment(
                   lastX, lastY, lastL + 1, xreal, yreal, grids[i].layer + 1),
-              net_segs,
+              scratch,
               route);
           lastX = xreal;
           lastY = yreal;
@@ -1569,9 +1636,7 @@ NetRouteMap FastRouteCore::getRoutes()
         }
       }
     }
-  }
-
-  return routes;
+  });
 }
 
 // Updates the layer assignment for specific route segments after repair
@@ -1674,15 +1739,15 @@ void FastRouteCore::getPlanarRoute(odb::dbNet* db_net, GRoute& route)
   int netID;
   bool exists;
   getNetId(db_net, netID, exists);
+  RouteExtractScratch scratch;
+  getPlanarRouteById(netID, route, scratch);
+}
 
-  std::unordered_set<GSegment, GSegmentHash> net_segs;
-
-  // Bridge implicit vias at Steiner branch points where two adjacent edges
-  // arrive on different pseudo-layers; otherwise the parasitic graph for the
-  // net is disconnected. Only bridge across a single cut layer -- multi-layer
-  // gaps mean the intermediate via stack is already in place from a
-  // previously processed edge.
-  std::map<std::pair<int, int>, int> point_pseudo_layer;
+void FastRouteCore::getPlanarRouteById(const int netID,
+                                       GRoute& route,
+                                       RouteExtractScratch& scratch)
+{
+  scratch.reset();
 
   const auto& treeedges = sttrees_[netID].edges;
   const int num_edges = sttrees_[netID].num_edges();
@@ -1713,13 +1778,8 @@ void FastRouteCore::getPlanarRoute(odb::dbNet* db_net, GRoute& route)
       int lastL = (lastX == second_x) ? layer_v : layer_h;
 
       // Edge entry: bridge if a prior edge left this XY on a different layer.
-      recordLayerAndBridge(lastX,
-                           lastY,
-                           lastL,
-                           /*is_3d_route=*/false,
-                           point_pseudo_layer,
-                           net_segs,
-                           route);
+      recordLayerAndBridge(
+          lastX, lastY, lastL, /*is_3d_route=*/false, scratch, route);
 
       for (int i = 1; i <= routeLen; i++) {
         const int xreal = (tile_size_ * (grids[i].x + 0.5)) + x_corner_;
@@ -1730,7 +1790,7 @@ void FastRouteCore::getPlanarRoute(odb::dbNet* db_net, GRoute& route)
           if (lastL == layer_h) {
             addSegment(
                 GSegment(lastX, lastY, lastL + 1, lastX, lastY, layer_v + 1),
-                net_segs,
+                scratch,
                 route);
           }
           lastL = layer_v;
@@ -1740,7 +1800,7 @@ void FastRouteCore::getPlanarRoute(odb::dbNet* db_net, GRoute& route)
           if (lastL == layer_v) {
             addSegment(
                 GSegment(lastX, lastY, lastL + 1, lastX, lastY, layer_h + 1),
-                net_segs,
+                scratch,
                 route);
           }
           lastL = layer_h;
@@ -1748,27 +1808,21 @@ void FastRouteCore::getPlanarRoute(odb::dbNet* db_net, GRoute& route)
         }
         lastX = xreal;
         lastY = yreal;
-        addSegment(segment, net_segs, route);
+        addSegment(segment, scratch, route);
         // Per-hop commit: catches the case where *this* edge ends or passes
         // through an XY that a previously processed edge entered on a
         // different layer (edge-entry bridging alone misses this).
-        recordLayerAndBridge(lastX,
-                             lastY,
-                             lastL,
-                             /*is_3d_route=*/false,
-                             point_pseudo_layer,
-                             net_segs,
-                             route);
+        recordLayerAndBridge(
+            lastX, lastY, lastL, /*is_3d_route=*/false, scratch, route);
       }
     }
   }
 }
 
-void FastRouteCore::convertGridsToSegments(
-    const std::vector<GPoint3D>& grids,
-    int grid_count,
-    std::unordered_set<GSegment, GSegmentHash>& net_segs,
-    GRoute& route)
+void FastRouteCore::convertGridsToSegments(const std::vector<GPoint3D>& grids,
+                                           int grid_count,
+                                           RouteExtractScratch& scratch,
+                                           GRoute& route)
 {
   int lastX = (tile_size_ * (grids[0].x + 0.5)) + x_corner_;
   int lastY = (tile_size_ * (grids[0].y + 0.5)) + y_corner_;
@@ -1786,7 +1840,7 @@ void FastRouteCore::convertGridsToSegments(
     GSegment segment
         = GSegment(lastX, lastY, lastL + 1, xreal, yreal, currentL + 1);
     segment.setIs3DRoute(true);
-    addSegment(segment, net_segs, route);
+    addSegment(segment, scratch, route);
 
     lastX = xreal;
     lastY = yreal;
@@ -1799,14 +1853,15 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
   int netID;
   bool exists;
   getNetId(db_net, netID, exists);
+  RouteExtractScratch scratch;
+  get3DRouteById(netID, route, scratch);
+}
 
-  std::unordered_set<GSegment, GSegmentHash> net_segs;
-
-  // Bridge real-3D layer transitions at Steiner edge boundaries that the
-  // per-edge via-stack handling below does not cover. Only adjacent-layer
-  // gaps need bridging; wider gaps are already covered by the existing
-  // via stack at the shared XY.
-  std::map<std::pair<int, int>, int> point_pseudo_layer;
+void FastRouteCore::get3DRouteById(const int netID,
+                                   GRoute& route,
+                                   RouteExtractScratch& scratch)
+{
+  scratch.reset();
 
   const auto& treeedges = sttrees_[netID].edges;
   const int num_edges = sttrees_[netID].num_edges();
@@ -1821,7 +1876,8 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
       int node1_alias = treeedge->n1a;
       int node2_alias = treeedge->n2a;
 
-      std::vector<GPoint3D> filled_grids;
+      auto& filled_grids = scratch.filled_grids;
+      filled_grids.clear();
 
       // Handle vias for node1_alias (start node)
       if (node1_alias < num_terminals || treenodes[node1_alias].hID == edgeID
@@ -1892,7 +1948,7 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
       }
 
       convertGridsToSegments(
-          filled_grids, filled_grids.size() - 1, net_segs, route);
+          filled_grids, filled_grids.size() - 1, scratch, route);
       // Cross-edge layer continuity: record each filled_grid's layer at its
       // XY, bridging if a prior edge left this XY on a different layer.
       const int grid_count = static_cast<int>(filled_grids.size());
@@ -1900,13 +1956,8 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
         const auto& g = filled_grids[j];
         const int x_real = (tile_size_ * (g.x + 0.5)) + x_corner_;
         const int y_real = (tile_size_ * (g.y + 0.5)) + y_corner_;
-        recordLayerAndBridge(x_real,
-                             y_real,
-                             g.layer,
-                             /*is_3d_route=*/true,
-                             point_pseudo_layer,
-                             net_segs,
-                             route);
+        recordLayerAndBridge(
+            x_real, y_real, g.layer, /*is_3d_route=*/true, scratch, route);
       }
     } else if (treeedge->route.routelen > 0) {
       // Handle zero-length edges (len == 0) that carry via route grids.
@@ -1922,20 +1973,15 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
       // Without this branch the via is silently dropped, leaving RSZ unable
       // to build a connected tree (RSZ-0074).
       convertGridsToSegments(
-          treeedge->route.grids, treeedge->route.routelen, net_segs, route);
+          treeedge->route.grids, treeedge->route.routelen, scratch, route);
       // Cross-edge layer continuity on the zero-length-via-edge branch too.
       const int grid_count = treeedge->route.routelen + 1;
       for (int j = 0; j < grid_count; j++) {
         const auto& g = treeedge->route.grids[j];
         const int x_real = (tile_size_ * (g.x + 0.5)) + x_corner_;
         const int y_real = (tile_size_ * (g.y + 0.5)) + y_corner_;
-        recordLayerAndBridge(x_real,
-                             y_real,
-                             g.layer,
-                             /*is_3d_route=*/true,
-                             point_pseudo_layer,
-                             net_segs,
-                             route);
+        recordLayerAndBridge(
+            x_real, y_real, g.layer, /*is_3d_route=*/true, scratch, route);
       }
     }
   }
@@ -1943,26 +1989,15 @@ void FastRouteCore::get3DRoute(odb::dbNet* db_net, GRoute& route)
 
 NetRouteMap FastRouteCore::getPlanarRoutes()
 {
-  NetRouteMap routes;
-
-  // Get routes before layer assignment
-  if (!is_3d_step_) {
-    for (const int& netID : net_ids_) {
-      auto fr_net = nets_[netID];
-      odb::dbNet* db_net = fr_net->getDbNet();
-      GRoute& route = routes[db_net];
-      getPlanarRoute(db_net, route);
-    }
-  } else {
-    for (const int& netID : net_ids_) {
-      auto fr_net = nets_[netID];
-      odb::dbNet* db_net = fr_net->getDbNet();
-      GRoute& route = routes[db_net];
-      get3DRoute(db_net, route);
-    }
-  }
-
-  return routes;
+  // Get routes before or after layer assignment
+  return collectRoutes(
+      [this](const int netID, GRoute& route, RouteExtractScratch& scratch) {
+        if (!is_3d_step_) {
+          getPlanarRouteById(netID, route, scratch);
+        } else {
+          get3DRouteById(netID, route, scratch);
+        }
+      });
 }
 
 void FastRouteCore::getBlockage(odb::dbTechLayer* layer,
