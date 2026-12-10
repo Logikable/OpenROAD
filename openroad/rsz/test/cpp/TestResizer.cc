@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026, The OpenROAD Authors
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -2522,6 +2523,86 @@ TEST_F(TestResizer, RepairDesignRecomputesAllDriversOnMultiDriverNet)
   const float delay_fresh = sta::delayAsFloat(sta_->graph()->arcDelay(
       cell_edge, cell_edge->timingArcSet()->arcs()[0], ap));
   EXPECT_EQ(delay_after_rd, delay_fresh);
+}
+
+TEST_F(TestResizer, RepairDesignForwardPassDirtyExactness)
+{
+  odb::dbChip* chip = odb::dbChip::create(db_.get(), db_->getTech());
+  block_ = odb::dbBlock::create(chip, "top");
+  block_->setDefUnits(db_->getTech()->getLefUnits());
+  block_->setDieArea(odb::Rect(0, 0, 400000, 100000));
+  auto port = [&](const char* nm, odb::dbIoType io) {
+    odb::dbNet* n = odb::dbNet::create(block_, nm);
+    odb::dbBTerm::create(n, nm)->setIoType(io);
+    return n;
+  };
+  auto buf = [&](const char* nm, const char* m, int x, odb::dbNet* a) {
+    auto* z = odb::dbNet::create(block_, nm);
+    makePlacedBuf(nm, m, x, 0, a, z);
+    return z;
+  };
+  auto* clk = port("clk", odb::dbIoType::INPUT);
+  auto* in = port("in", odb::dbIoType::INPUT);
+  auto* n1 = buf("b0", "BUF_X1", 1000, in);
+  for (int i = 0; i < 8; ++i) {
+    buf(("t" + std::to_string(i)).c_str(), "BUF_X4", 150000, n1);
+  }
+  auto* lq = odb::dbNet::create(block_, "lq");
+  auto* lat = odb::dbInst::create(block_, db_->findMaster("DLH_X1"), "l");
+  lat->setLocation(150000, 5000);
+  lat->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+  lat->findITerm("G")->connect(clk);
+  lat->findITerm("D")->connect(n1);
+  lat->findITerm("Q")->connect(lq);
+  buf("ls", "BUF_X4", 170000, lq);
+  auto* o1 = port("out1", odb::dbIoType::OUTPUT);
+  makePlacedBuf("b2", "BUF_X1", 160000, 0, buf("b1", "BUF_X1", 150000, n1), o1);
+  auto* o3 = port("out3", odb::dbIoType::OUTPUT);
+  makePlacedBuf("b4", "BUF_X1", 160000, 0, buf("b3", "BUF_X1", 150000, n1), o3);
+  auto* p2 = buf("p2", "BUF_X4", 75000, buf("p1", "BUF_X4", 1000, in));
+  auto* o2 = port("out2", odb::dbIoType::OUTPUT);
+  auto md = buildTwoDriverNet(p2, n1, o2, 150000, 150000, 175000, 0);
+  for (int i = 0; i < 4; ++i) {
+    buf(("s" + std::to_string(i)).c_str(), "BUF_X4", 175000, md.shared_net);
+  }
+  initRepairDesignBlock({"in"}, 0.04f);
+  const sta::Pin* d2_pin = db_network_->dbToSta(md.d2->findITerm("Z"));
+  ASSERT_EQ(db_network_->drivers(d2_pin)->size(), 1u);
+  auto* g = sta_->graph();
+  auto* d1_v = g->pinDrvrVertex(db_network_->dbToSta(md.d1->findITerm("Z")));
+  auto* d2_v = g->pinDrvrVertex(d2_pin);
+  const sta::VertexSeq drvrs = sta_->levelizedDrvrVertices();
+  ASSERT_LT(std::ranges::find(drvrs, d2_v), std::ranges::find(drvrs, d1_v));
+  sta::Edge* d2_edge = findCellInEdge(d2_v);
+  ASSERT_NE(d2_edge, nullptr);
+  const auto ap = sta_->cmdScene()->dcalcAnalysisPtIndex(sta::MinMax::max());
+  const auto* arc = d2_edge->timingArcSet()->arcs()[0];
+  const float d2_before = sta::delayAsFloat(g->arcDelay(d2_edge, arc, ap));
+  resizer_.repairDesign(0.0, 0.0, 0.0, false, false, false, false);
+  EXPECT_GE(RepairDesignTestPeer::skippedDelayCalcCount(resizer_), 5);
+  EXPECT_GT(resizer_.repairDesignBufferCount(), 0);
+  EXPECT_LT(sta::delayAsFloat(g->arcDelay(d2_edge, arc, ap)), d2_before);
+  EXPECT_EQ(md.d1->getMaster(), db_->findMaster("BUF_X1"));
+  auto snap_slews = [&]() {
+    std::vector<std::array<float, 4>> out;
+    for (sta::VertexIterator vi(g); vi.hasNext();) {
+      sta::Vertex* v = vi.next();
+      for (size_t s = 0; s < g->slewCount(); ++s) {
+        const sta::Slew sl = g->slew(v, s);
+        out.push_back({sl.mean(), sl.meanShift(), sl.stdDev2(), sl.skewness()});
+      }
+    }
+    return out;
+  };
+  sta_->findDelays();
+  sta_->graphDelayCalc()->findDelays(d1_v);
+  sta_->findDelays();
+  const auto slews_after_rd = snap_slews();
+  sta_->delaysInvalid();
+  sta_->findDelays();
+  EXPECT_EQ(slews_after_rd, snap_slews());
+  resizer_.repairDesign(0.0, 0.0, 0.0, false, false, false, false);
+  EXPECT_EQ(resizer_.repairDesignBufferCount(), 0);
 }
 
 }  // namespace rsz

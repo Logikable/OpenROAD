@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_set>
 #include <vector>
 
@@ -136,6 +138,14 @@ class RepairDesign : sta::dbStaState
                  int& length_violations,
                  bool delays_valid = false,
                  bool* parasitics_updated = nullptr);
+  // Mark fanout drivers whose forward-pass slew change was not already
+  // propagated by sta_->findDelays().
+  void collectForwardDirtyDrivers(
+      const sta::VertexSeq& load_vertices,
+      const std::vector<sta::Slew>& pre_fwd_slews,
+      size_t slew_count,
+      const std::set<sta::Vertex*>& annotations_to_clean_up,
+      std::unordered_set<const sta::Vertex*>& dirty_drvrs) const;
   void collectNetDrivers(const sta::Pin* pin,
                          bool is_input,
                          std::vector<const sta::Vertex*>& drvrs) const;
